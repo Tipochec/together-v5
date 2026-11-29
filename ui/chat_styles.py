@@ -731,7 +731,7 @@ body{
 
 .emoji-grid{
     display:grid;
-    grid-template-columns:repeat(8,1fr);
+    grid-template-columns:repeat(8,minmax(0,1fr));
     gap:3px;
 }
 
@@ -744,6 +744,7 @@ body{
     border-radius:8px;
     cursor:pointer;
     user-select:none;
+    overflow:hidden;
     transition:background 0.12s ease, transform 0.1s ease;
 }
 .emoji-item:hover{

@@ -13,6 +13,8 @@ import os
 import json
 import re
 import difflib
+import shutil
+import uuid
 from datetime import datetime
 from collections import deque
 
@@ -78,35 +80,132 @@ def _settings_path():
     return data_path("settings.json")
 
 
-def load_settings():
-    settings = {}
-    try:
-        with open(_settings_path(), "r", encoding="utf-8") as f:
-            settings = json.load(f)
-    except FileNotFoundError:
-        settings = {}
-    except Exception as e:
-        try:
-            log_path = os.path.join(os.path.dirname(_settings_path()), "network_debug.log")
-            with open(log_path, "a", encoding="utf-8") as lf:
-                import time
-                lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
-                         f"SETTINGS_JSON_BROKEN error={e}\n")
-        except Exception:
-            pass
-        settings = {}
+def _settings_bak_path():
+    return data_path("settings.json.bak")
 
-    # Убеждаемся, что у устройства есть уникальный device_id (генерируется 1 раз)
-    if not settings.get("device_id"):
-        import uuid
-        settings["device_id"] = "dev_" + uuid.uuid4().hex[:12]
+
+_settings_file_lock = threading.RLock()
+
+
+def save_settings_dict(settings: dict) -> bool:
+    """
+    Атомарно сохраняет настройки в settings.json с созданием резервной копии .bak.
+    Предотвращает повреждение или обнуление файла при сбоях, гонках потоков или перезапусках.
+    """
+    if not isinstance(settings, dict):
+        return False
+
+    target = _settings_path()
+    bak_file = _settings_bak_path()
+    tmp_file = target + f".tmp.{os.getpid()}_{int(time.time()*1000)}"
+
+    with _settings_file_lock:
         try:
-            with open(_settings_path(), "w", encoding="utf-8") as f:
+            target_dir = os.path.dirname(target)
+            if target_dir:
+                os.makedirs(target_dir, exist_ok=True)
+
+            # 1. Записываем во временный файл в той же директории
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(settings, f, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
 
-    return settings
+            # 2. Если текущий файл существует и не пустой — обновляем бэкап .bak
+            if os.path.exists(target) and os.path.getsize(target) > 5:
+                try:
+                    shutil.copy2(target, bak_file)
+                except Exception:
+                    pass
+
+            # 3. Атомарно подменяем старый файл новым (с повторами при блокировке антивирусом)
+            replaced = False
+            for _ in range(5):
+                try:
+                    os.replace(tmp_file, target)
+                    replaced = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+
+            if not replaced:
+                os.replace(tmp_file, target)
+
+            return True
+        except Exception as e:
+            try:
+                log_path = data_path("network_debug.log")
+                with open(log_path, "a", encoding="utf-8") as lf:
+                    lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] SAVE_SETTINGS_ERROR: {e}\n")
+            except Exception:
+                pass
+            if os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except Exception:
+                    pass
+            return False
+
+
+def load_settings() -> dict:
+    """
+    Безопасно загружает настройки.
+    Если основной файл повреждён или временно заблокирован,
+    восстанавливает настройки из settings.json.bak.
+    Никогда не сбрасывает настройки при временных ошибках чтения.
+    """
+    target = _settings_path()
+    bak_file = _settings_bak_path()
+    settings = {}
+    loaded = False
+
+    with _settings_file_lock:
+        # 1. Попытка прочитать основной файл (с 3 короткими попытками при коллизии доступа)
+        if os.path.exists(target) and os.path.getsize(target) > 0:
+            for _ in range(3):
+                try:
+                    with open(target, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and data:
+                        settings = data
+                        loaded = True
+                        break
+                except (json.JSONDecodeError, OSError):
+                    time.sleep(0.05)
+
+        # 2. Если основной файл битый, пустой или не прочитался — пробуем бэкап .bak
+        if not loaded and os.path.exists(bak_file) and os.path.getsize(bak_file) > 0:
+            try:
+                with open(bak_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data:
+                    settings = data
+                    loaded = True
+                    try:
+                        log_path = data_path("network_debug.log")
+                        with open(log_path, "a", encoding="utf-8") as lf:
+                            lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] SETTINGS: успешно восстановлены из бэкапа settings.json.bak!\n")
+                        shutil.copy2(bak_file, target)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        # 3. Первый запуск: файлов настроек нет вообще
+        if not loaded and not os.path.exists(target) and not os.path.exists(bak_file):
+            settings["device_id"] = "dev_" + uuid.uuid4().hex[:12]
+            save_settings_dict(settings)
+            return settings
+
+        # 4. Если настройки прочитались, но почему-то не было device_id
+        if loaded and not settings.get("device_id"):
+            settings["device_id"] = "dev_" + uuid.uuid4().hex[:12]
+            save_settings_dict(settings)
+
+        return settings
 
 
 def is_same_window(app1, title1, app2, title2):

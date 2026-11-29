@@ -440,6 +440,15 @@ function escapeHtml(str) {
         .replace(/'/g, "&#039;");
 }
 
+function isEligibleRecentEmoji(item) {
+    if (!item || typeof item !== "string") return false;
+    if (item === "cat") return false;
+    if (ALL_KAOMOJIS.includes(item)) return false;
+    // Исключаем каомодзи и длинные текстовые смайлики
+    if (/[()[\]{}~^\\/|_~*ノツД∀▔‿˘з⌣]/.test(item)) return false;
+    return true;
+}
+
 const DEFAULT_RECENTS = ["❤️", "✨", "🥰", "😊", "😂", "🥺", "🔥", "😘"];
 let _recentItems = [...DEFAULT_RECENTS];
 let _recentLoadedFromBackend = false;
@@ -450,19 +459,20 @@ async function loadRecentFromBackend() {
         if (window.pywebview && pywebview.api && pywebview.api.get_recent_emojis) {
             const res = await pywebview.api.get_recent_emojis();
             if (Array.isArray(res) && res.length > 0) {
-                _recentItems = res.filter(x => x && x !== "cat").slice(0, 16);
+                _recentItems = res.filter(isEligibleRecentEmoji).slice(0, 16);
                 _recentLoadedFromBackend = true;
             }
         }
     } catch(e) {}
-    _recentItems = _recentItems.filter(x => x && x !== "cat");
+    _recentItems = _recentItems.filter(isEligibleRecentEmoji);
+    if (_recentItems.length === 0) _recentItems = [...DEFAULT_RECENTS];
     return _recentItems;
 }
 
 function recordRecentItem(item) {
-    if (!item || item === "cat") return;
+    if (!isEligibleRecentEmoji(item)) return;
     try {
-        _recentItems = [item, ..._recentItems.filter(x => x !== item && x !== "cat")].slice(0, 16);
+        _recentItems = [item, ..._recentItems.filter(x => x !== item && isEligibleRecentEmoji(x))].slice(0, 16);
         renderRecentEmojis();
         if (window.pywebview && pywebview.api && pywebview.api.save_recent_emojis) {
             pywebview.api.save_recent_emojis(_recentItems).catch(() => {});
@@ -477,7 +487,7 @@ function renderRecentEmojis() {
     if (!rGrid) return;
     rGrid.innerHTML = "";
     for (const item of _recentItems) {
-        if (!item || item === "cat") continue;
+        if (!isEligibleRecentEmoji(item)) continue;
         const el = document.createElement("span");
         el.className = "emoji-item";
         el.textContent = item;

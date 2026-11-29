@@ -72,6 +72,12 @@ def main():
     threading.Thread(target=network.start, daemon=True).start()
     threading.Thread(target=stats.start,   daemon=True).start()
 
+    try:
+        from core.extra_tracker import start_extra_trackers
+        start_extra_trackers()
+    except Exception as e:
+        print("Ошибка запуска extra_trackers:", e)
+
     from ui.window import run_webview_loop
     run_webview_loop(tracker, network, stats)
 

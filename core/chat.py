@@ -131,13 +131,25 @@ class ChatManager:
         return self.get_messages(limit)
 
 
+def is_eligible_recent_emoji(e):
+    if not e or not isinstance(e, str):
+        return False
+    if e == "cat":
+        return False
+    # Исключаем каомодзи и длинные текстовые смайлики
+    for ch in "()[]{}^\\/|_~*ノツД∀▔‿˘з⌣":
+        if ch in e:
+            return False
+    return True
+
+
 def get_recent_emojis():
     try:
         from core.tracker import load_settings
         s = load_settings()
         recents = s.get("recent_emojis")
         if isinstance(recents, list) and recents:
-            cleaned = [e for e in recents if e != "cat"]
+            cleaned = [e for e in recents if is_eligible_recent_emoji(e)]
             if cleaned:
                 return cleaned
     except Exception:
@@ -147,13 +159,10 @@ def get_recent_emojis():
 
 def save_recent_emojis(emojis):
     try:
-        import json
-        from core.tracker import load_settings, _settings_path
+        from core.tracker import load_settings, save_settings_dict
         s = load_settings()
-        cleaned = [e for e in emojis if e != "cat"]
+        cleaned = [e for e in emojis if is_eligible_recent_emoji(e)]
         s["recent_emojis"] = list(cleaned)[:24]
-        with open(_settings_path(), "w", encoding="utf-8") as f:
-            json.dump(s, f, ensure_ascii=False, indent=2)
-        return True
+        return save_settings_dict(s)
     except Exception:
         return False

@@ -62,6 +62,13 @@ class WindowAPI:
                     break
             return res
 
+        from core.paths import is_test_instance
+        try:
+            from core.extra_tracker import get_extra_data
+            local_extra = get_extra_data()
+        except Exception:
+            local_extra = None
+
         return {
             "my": {
                 "app":      current.get("app","—"),
@@ -74,6 +81,7 @@ class WindowAPI:
                 "name":       s.get("name") or "Я",
                 "gender":   s.get("gender") or "male",
                 "avatar":   s.get("avatar") or "",
+                "extra_info": local_extra if is_test_instance() else None,
             },
             "my_history":  fmt(history, "you"),
             "partner":     partner,
@@ -91,7 +99,7 @@ class WindowAPI:
         return s
 
     def save_settings(self, data):
-        from core.tracker import load_settings, _settings_path
+        from core.tracker import load_settings, save_settings_dict
         try:
             # Ключ подключения часто копируют/вставляют откуда-то (из
             # сообщения, заметки) — если туда случайно затесался пробел
@@ -102,8 +110,7 @@ class WindowAPI:
                 data["pairing_key"] = data["pairing_key"].strip()
             current = load_settings()
             current.update(data)
-            with open(_settings_path(), "w", encoding="utf-8") as f:
-                json.dump(current, f, ensure_ascii=False, indent=2)
+            save_settings_dict(current)
             from core.network import _log
             _log(f"SETTINGS: настройки успешно обновлены: name='{current.get('name')}', gender='{current.get('gender')}', key_len={len(current.get('pairing_key', ''))}")
             if _network:
@@ -121,7 +128,7 @@ class WindowAPI:
 
     def set_sound_volume(self, kind, volume):
         from core.notifications import set_chat_volume, set_heart_volume
-        from core.tracker import load_settings, _settings_path
+        from core.tracker import load_settings, save_settings_dict
         try:
             vol = max(0, min(100, int(volume)))
             current = load_settings()
@@ -131,8 +138,7 @@ class WindowAPI:
             else:
                 set_chat_volume(vol)
                 current["volume_chat"] = vol
-            with open(_settings_path(), "w", encoding="utf-8") as f:
-                json.dump(current, f, ensure_ascii=False, indent=2)
+            save_settings_dict(current)
             return True
         except Exception as e:
             print("set_sound_volume error:", e)
@@ -179,23 +185,21 @@ class WindowAPI:
             if not data_uri:
                 return None
 
-            from core.tracker import load_settings, _settings_path
+            from core.tracker import load_settings, save_settings_dict
             current = load_settings()
             current["avatar"] = data_uri
-            with open(_settings_path(), "w", encoding="utf-8") as f:
-                json.dump(current, f, ensure_ascii=False, indent=2)
+            save_settings_dict(current)
             return data_uri
         except Exception as e:
             print("pick_avatar error:", e)
             return None
 
     def remove_avatar(self):
-        from core.tracker import load_settings, _settings_path
+        from core.tracker import load_settings, save_settings_dict
         try:
             current = load_settings()
             current["avatar"] = ""
-            with open(_settings_path(), "w", encoding="utf-8") as f:
-                json.dump(current, f, ensure_ascii=False, indent=2)
+            save_settings_dict(current)
         except Exception as e:
             print("remove_avatar error:", e)
         return True
@@ -283,7 +287,7 @@ class WindowAPI:
         названия. Ключ — чисто технический идентификатор: используем
         "custom_N", само название хранится отдельно и показывается
         пользователю как есть."""
-        from core.tracker import load_settings, _settings_path
+        from core.tracker import load_settings, save_settings_dict
         name = (name or "").strip()
         if not name:
             return None
@@ -295,10 +299,7 @@ class WindowAPI:
         key = f"custom_{n}"
         custom[key] = {"name": name, "color": color or "#a89ef0"}
         settings["custom_categories"] = custom
-        try:
-            with open(_settings_path(), "w", encoding="utf-8") as f:
-                json.dump(settings, f, ensure_ascii=False, indent=2)
-        except Exception:
+        if not save_settings_dict(settings):
             return None
         return {"key": key, "name": name, "color": custom[key]["color"]}
       

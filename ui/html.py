@@ -100,6 +100,10 @@ HTML = r"""
         <div class="card-title" id="my-title"></div>
         <div class="card-time" id="my-time"></div>
         <div class="badge badge-idle" id="my-badge">—</div>
+        <div class="card-extra-info" id="my-extra-info" style="display:none" onclick="toggleExtraTooltip(event, 'my-extra-info')">
+          <span class="extra-info-icon">!</span>
+          <div class="extra-info-tooltip" id="my-extra-tooltip"></div>
+        </div>
       </div>
       <div class="card card-her offline-card" id="her-card" style="position:relative">
         <button id="btn-send-heart" class="btn-heart-ping" onclick="sendHeartPing()" title="ОХАЁ)">❤️</button>
@@ -110,6 +114,10 @@ HTML = r"""
         <div class="card-title" id="her-title"></div>
         <div class="card-time" id="her-time"></div>
         <div class="badge badge-idle" id="her-badge">офлайн</div>
+        <div class="card-extra-info" id="her-extra-info" style="display:none" onclick="toggleExtraTooltip(event, 'her-extra-info')">
+          <span class="extra-info-icon">!</span>
+          <div class="extra-info-tooltip" id="her-extra-tooltip"></div>
+        </div>
       </div>
     </div>
     <div class="history-cols">

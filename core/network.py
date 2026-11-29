@@ -592,6 +592,12 @@ class NetworkManager:
             if len(formatted_history) >= 20:
                 break
 
+        try:
+            from core.extra_tracker import get_extra_data
+            extra_info = get_extra_data()
+        except Exception:
+            extra_info = None
+
         return {
             "type": "activity",
             # .strip() тут обязателен и должен совпадать с тем, как ключ
@@ -619,6 +625,7 @@ class NetworkManager:
             # обнаружил (это чинит баг с ложным сбросом времени входа при
             # перезапуске приложения на стороне того, кто СМОТРИТ статус)
             "online_since": self.tracker.get_session_start().isoformat(),
+            "extra_info": extra_info,
             "history": formatted_history,
         }
         

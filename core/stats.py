@@ -89,10 +89,8 @@ def _load_settings_dict():
 
 
 def _save_settings_dict(s):
-    from core.tracker import _settings_path
-    import json
-    with open(_settings_path(), "w", encoding="utf-8") as f:
-        json.dump(s, f, ensure_ascii=False, indent=2)
+    from core.tracker import save_settings_dict
+    return save_settings_dict(s)
 
 
 def get_app_customizations():

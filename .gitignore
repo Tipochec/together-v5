@@ -1,5 +1,6 @@
 # Личные настройки
 settings.json
+settings.json.*
 
 # Кеш AI-категорий (у каждого свой)
 ai_categories_cache.json
@@ -34,6 +35,7 @@ out.txt
 
 # Generated audio & test batches
 *.wav
+media_stream.ps1
 Запустить_Тест.bat
 installer_output/
 *_gf.log

@@ -194,7 +194,201 @@ function updateCard(prefix,data,online){
       afkBtn.title=isManual?'Режим AFK активен (нажми, чтобы снять)':'Объявить AFK (Я отошёл)';
     }
   }
+
+  const extraEl = document.getElementById(prefix+'-extra-info');
+  const tooltipEl = document.getElementById(prefix+'-extra-tooltip');
+  if(extraEl){
+    const hasData = online && hasExtraInfo(data.extra_info);
+    if(hasData){
+      extraEl.style.display = 'inline-flex';
+      if(tooltipEl) tooltipEl.innerHTML = renderExtraTooltip(data.extra_info);
+    } else {
+      extraEl.style.display = 'none';
+      if(tooltipEl) tooltipEl.innerHTML = '';
+      extraEl.classList.remove('show-tooltip');
+    }
+  }
 }
+
+function hasExtraInfo(extra){
+  if(!extra) return false;
+  if(typeof extra === 'string') return extra.trim().length > 0;
+  if(typeof extra === 'object'){
+    return !!(extra.music || extra.cs2);
+  }
+  return false;
+}
+
+function renderExtraTooltip(data){
+  if(!data) return '';
+  if(typeof data === 'string'){
+    return `<div class="extra-popup-content"><div class="extra-raw-text">${escapeHtml(data)}</div></div>`;
+  }
+
+  const music = data.music;
+  const cs2 = data.cs2;
+  if(!music && !cs2) return '';
+
+  let html = '<div class="extra-popup-content">';
+
+  // 1. Блок Яндекс Музыки
+  if(music && music.title){
+    const isPlaying = music.status === 'playing';
+    const statusText = isPlaying ? '▶ Играет' : '⏸ Пауза';
+    const statusClass = isPlaying ? 'status-playing' : 'status-paused';
+    const artist = music.artist ? escapeHtml(music.artist) : '';
+    const title = escapeHtml(music.title);
+    const fullTrack = music.artist ? `${music.artist} — ${music.title}` : music.title;
+    const safeTrackCopy = escapeHtml(fullTrack).replace(/"/g, '&quot;');
+
+    html += `
+      <div class="extra-block extra-music">
+        <div class="extra-header">
+          <div class="extra-title-group">
+            <span class="extra-icon">🎵</span>
+            <span class="extra-name">Яндекс Музыка</span>
+          </div>
+          <span class="extra-pill ${statusClass}">${statusText}</span>
+        </div>
+        <div class="extra-track-wrap">
+          <div class="extra-track-details" title="Нажмите, чтобы скопировать" onclick="copyTrackToClipboard(event, '${safeTrackCopy}')" style="cursor:pointer">
+            <div class="extra-track-title">${title}</div>
+            ${artist ? `<div class="extra-track-artist">${artist}</div>` : ''}
+          </div>
+          <button class="extra-copy-btn" onclick="copyTrackToClipboard(event, '${safeTrackCopy}')" title="Скопировать название трека">
+            <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor">
+              <path d="M16 1H4C2.9 1 2 1.9 2 3v14h2V3h12V1zm3 4H8C6.9 5 6 5.9 6 7v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/>
+            </svg>
+            <span class="copy-label">копия</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  // Разделитель, если оба блока активны
+  if(music && music.title && cs2){
+    html += '<div class="extra-divider"></div>';
+  }
+
+  // 2. Блок CS2
+  if(cs2){
+    const isMenu = cs2.activity === 'menu';
+    const statusText = isMenu ? 'В лобби' : 'В игре';
+    const statusClass = isMenu ? 'status-lobby' : 'status-playing';
+    const mapName = cs2.map ? escapeHtml(cs2.map) : (isMenu ? 'Главное меню' : 'В матче');
+    const roundNum = cs2.round;
+    const phase = cs2.phase;
+    const ctScore = cs2.ct_score ?? 0;
+    const tScore = cs2.t_score ?? 0;
+
+    let subHtml = '';
+    if(isMenu){
+      subHtml = '<div class="extra-cs2-sub">Поиск игры / Главное меню</div>';
+    } else {
+      let roundStr = '';
+      if(phase === 'warmup'){
+        roundStr = 'Разминка';
+      } else if(roundNum != null){
+        roundStr = `Раунд ${roundNum}`;
+      }
+      subHtml = `
+        <div class="extra-cs2-match-row">
+          ${roundStr ? `<span class="extra-cs2-round">${roundStr}</span>` : '<span></span>'}
+          <div class="extra-cs2-score">
+            <span class="score-ct">CT ${ctScore}</span>
+            <span class="score-sep">:</span>
+            <span class="score-t">${tScore} T</span>
+          </div>
+        </div>
+      `;
+    }
+
+    html += `
+      <div class="extra-block extra-cs2">
+        <div class="extra-header">
+          <div class="extra-title-group">
+            <span class="extra-icon">🎮</span>
+            <span class="extra-name">CS2: ${mapName}</span>
+          </div>
+          <span class="extra-pill ${statusClass}">${statusText}</span>
+        </div>
+        ${subHtml}
+      </div>
+    `;
+  }
+
+  html += '</div>';
+  return html;
+}
+
+function copyTrackToClipboard(e, text){
+  if(e){
+    e.stopPropagation();
+    e.preventDefault();
+  }
+  if(!text) return;
+
+  const temp = document.createElement('textarea');
+  temp.innerHTML = text;
+  const decoded = temp.value;
+
+  const fallbackCopy = () => {
+    try {
+      temp.value = decoded;
+      document.body.appendChild(temp);
+      temp.select();
+      document.execCommand('copy');
+      document.body.removeChild(temp);
+      return true;
+    } catch(err) {
+      return false;
+    }
+  };
+
+  const onSuccess = () => {
+    let target = null;
+    if(e && e.currentTarget){
+      if(e.currentTarget.classList.contains('extra-copy-btn')){
+        target = e.currentTarget;
+      } else if(e.currentTarget.parentNode){
+        target = e.currentTarget.parentNode.querySelector('.extra-copy-btn');
+      }
+    }
+    if(target){
+      const orig = target.innerHTML;
+      target.classList.add('copied');
+      target.innerHTML = `
+        <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor">
+          <path d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"/>
+        </svg>
+        <span class="copy-label">готово!</span>
+      `;
+      setTimeout(()=>{
+        target.classList.remove('copied');
+        target.innerHTML = orig;
+      }, 1800);
+    }
+  };
+
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(decoded).then(onSuccess).catch(()=>{
+      if(fallbackCopy()) onSuccess();
+    });
+  } else {
+    if(fallbackCopy()) onSuccess();
+  }
+}
+
+function toggleExtraTooltip(e, id){
+  if(e) e.stopPropagation();
+  const el = document.getElementById(id);
+  if(el) el.classList.toggle('show-tooltip');
+}
+
+document.addEventListener('click', ()=>{
+  document.querySelectorAll('.card-extra-info.show-tooltip').forEach(el=>el.classList.remove('show-tooltip'));
+});
 
 let _prevFirst={you:'',her:''};
 function updateTimeline(myH,herH,myGender,herGender){

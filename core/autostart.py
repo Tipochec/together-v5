@@ -58,8 +58,7 @@ def setup_autostart_once(app_name="Together"):
     пользователь через переключатель в настройках, старт приложения его
     больше не трогает.
     """
-    from core.tracker import load_settings, _settings_path
-    import json
+    from core.tracker import load_settings, save_settings_dict
 
     settings = load_settings()
     if settings.get("_autostart_initialized"):
@@ -68,11 +67,7 @@ def setup_autostart_once(app_name="Together"):
     setup_autostart(app_name=app_name, enable=True)
 
     settings["_autostart_initialized"] = True
-    try:
-        with open(_settings_path(), "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Автозапуск: не удалось сохранить флаг первого запуска — {e}")
+    save_settings_dict(settings)
 
 
 def is_autostart_enabled(app_name="Together"):
