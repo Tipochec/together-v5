@@ -13,7 +13,7 @@ import base64
 import io
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageOps
     _PIL_OK = True
 except ImportError:
     _PIL_OK = False
@@ -32,6 +32,7 @@ def make_avatar_data_uri(path):
         return None
     try:
         img = Image.open(path)
+        img = ImageOps.exif_transpose(img)
         img = img.convert("RGB")
 
         w, h = img.size

@@ -15,28 +15,33 @@ def setup_autostart(app_name="Together", enable=True):
 
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
     try:
-        key = winreg.OpenKey(
+        with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
             key_path,
             0,
             winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE
-        )
-        if enable:
-            if getattr(sys, 'frozen', False):
-                exe_path = f'"{sys.executable}" --autostart'
+        ) as key:
+            if enable:
+                if getattr(sys, 'frozen', False):
+                    exe_path = f'"{sys.executable}" --autostart'
+                else:
+                    py_dir = os.path.dirname(sys.executable)
+                    py_base = os.path.basename(sys.executable)
+                    if py_base.lower() == "python.exe":
+                        candidate = os.path.join(py_dir, "pythonw.exe")
+                        python_bin = candidate if os.path.isfile(candidate) else sys.executable
+                    else:
+                        python_bin = sys.executable
+                    script = os.path.abspath(
+                        os.path.join(os.path.dirname(__file__), "..", "main.py")
+                    )
+                    exe_path = f'"{python_bin}" "{script}" --autostart'
+                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, exe_path)
             else:
-                pythonw = sys.executable.replace("python.exe", "pythonw.exe")
-                script = os.path.abspath(
-                    os.path.join(os.path.dirname(__file__), "..", "main.py")
-                )
-                exe_path = f'"{pythonw}" "{script}" --autostart'
-            winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, exe_path)
-        else:
-            try:
-                winreg.DeleteValue(key, app_name)
-            except FileNotFoundError:
-                pass
-        winreg.CloseKey(key)
+                try:
+                    winreg.DeleteValue(key, app_name)
+                except FileNotFoundError:
+                    pass
     except Exception as e:
         print(f"Автозапуск: не удалось настроить — {e}")
 
@@ -73,18 +78,16 @@ def setup_autostart_once(app_name="Together"):
 def is_autostart_enabled(app_name="Together"):
     try:
         import winreg
-        key = winreg.OpenKey(
+        with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Run",
             0,
             winreg.KEY_QUERY_VALUE
-        )
-        try:
-            winreg.QueryValueEx(key, app_name)
-            winreg.CloseKey(key)
-            return True
-        except FileNotFoundError:
-            winreg.CloseKey(key)
-            return False
+        ) as key:
+            try:
+                winreg.QueryValueEx(key, app_name)
+                return True
+            except FileNotFoundError:
+                return False
     except Exception:
         return False

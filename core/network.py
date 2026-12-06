@@ -27,12 +27,22 @@ def get_relay_host():
     return DEFAULT_RELAY_HOST
 
 LOG_PATH = data_path("network_debug.log")
+LOG_MAX_BYTES = 1_048_576  # 1 МБ
 HEALTH_LOG_INTERVAL = 300  # раз в 5 минут пишем в лог "всё ок" / текущий статус
 
 _log_lock = threading.Lock()
 _last_throttled = {}
 _throttle_counts = {}   # key -> сколько раз событие было подавлено с последнего вывода
 _throttle_lock = threading.Lock()
+
+
+def _rotate_log_if_needed():
+    try:
+        if os.path.isfile(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+            old_path = LOG_PATH + ".old"
+            os.replace(LOG_PATH, old_path)
+    except Exception:
+        pass
 
 
 def _log(msg):
@@ -46,6 +56,7 @@ def _log(msg):
             pass
     try:
         with _log_lock:
+            _rotate_log_if_needed()
             with open(LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
     except Exception:
@@ -81,8 +92,13 @@ def get_network_log(lines=200):
     """Последние N строк лога, самые свежие — сверху (используется UI,
     кнопка в настройках)."""
     try:
-        with open(LOG_PATH, "r", encoding="utf-8") as f:
-            content = f.readlines()
+        with open(LOG_PATH, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            chunk_size = min(size, max(8192, lines * 256))
+            f.seek(max(0, size - chunk_size))
+            raw = f.read().decode("utf-8", errors="replace")
+        content = raw.splitlines(keepends=True)
         last_lines = content[-lines:]
         last_lines.reverse()
         return "".join(last_lines)
@@ -148,8 +164,10 @@ class NetworkManager:
         self._on_message = []
         self._on_heart = []
         self._on_typing = []
+        self._on_delivery = []
         self._running = False
         self._connected = False   # для колбэка on_status_change (эдж-детект)
+        self._partner_supports_e2e = False
         self._last_seen = 0       # timestamp последнего ЛЮБОГО пакета от партнёра
         self._client_socket = None
         self._send_lock = threading.Lock()  # защита от одновременной записи в
@@ -167,8 +185,38 @@ class NetworkManager:
         self._last_server_packet = 0      # время последнего пакета от сервера
         self._last_idle_reconnect = time.time()  # время последнего watchdog-переподключения
         self._idle_reconnect_count = 0    # счётчик попыток watchdog-переподключения
+        self._last_ping_sent = 0.0        # время последнего keepalive ping серверу
         self._outgoing_queue = []         # Очередь сообщений для гарантированной доставки
         self._outgoing_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+        self._wake_send = threading.Event()
+        if self.tracker:
+            self.tracker.on_change(lambda _: self._wake_send.set())
+        self._load_persisted_outgoing()
+
+    def _load_persisted_outgoing(self):
+        try:
+            pending = self.chat.get_undelivered_outgoing()
+            if not pending:
+                return
+            with self._outgoing_lock:
+                existing_uids = {p.get("msg_uid") for p in self._outgoing_queue}
+                for m in pending:
+                    uid = m.get("msg_uid")
+                    if uid and uid not in existing_uids:
+                        self._outgoing_queue.append({
+                            "type": "message",
+                            "sender": m.get("sender") or "",
+                            "text": (m.get("text") or "")[:1000],
+                            "time": m.get("time") or datetime.now().isoformat(),
+                            "msg_uid": uid,
+                            "reply_to_uid": m.get("reply_to_uid"),
+                            "reply_sender": m.get("reply_sender"),
+                            "reply_text": m.get("reply_text"),
+                            "sticker": m.get("sticker"),
+                        })
+        except Exception as e:
+            _log(f"MSG: ошибка загрузки неотправленных сообщений: {e}")
 
     def on_partner_update(self, cb): self._on_partner_update.append(cb)
     def on_status_change(self, cb):  self._on_status_change.append(cb)
@@ -181,6 +229,9 @@ class NetworkManager:
 
     def on_typing(self, cb):
         self._on_typing.append(cb)
+
+    def on_delivery(self, cb):
+        self._on_delivery.append(cb)
 
     def send_typing(self, is_typing: bool):
         """Отправляет партнеру легкий сигнал о наборе текста (без сохранения в оффлайн-буфер)."""
@@ -290,20 +341,26 @@ class NetworkManager:
                             pass
 
             # Сторожевой таймер (Watchdog):
-            # Если партнёр оффлайн, но наш клиентский сокет к relay открыт:
-            # проверяем, как давно мы получали данные от партнёра.
-            # Если тишина длится дольше интервала (30с -> 60с -> 120с),
-            # автоматически переоткрываем сокет к relay-серверу.
-            # Это мгновенно чинит рассинхрон сессий (когда relay потерял writer
-            # из-за TCP drop'а, но не закрыл соединение) и защищает от "зависших сокетов".
+            # Если партнёр оффлайн, но сокет к relay-серверу открыт:
+            # раз в 30 сек шлём серверу лёгкий ping, и переоткрываем сокет
+            # ТОЛЬКО если сам сервер не отвечает дольше 50 секунд.
             if not self._connected and self._client_socket is not None:
-                base_time = self._last_seen if self._last_seen > 0 else self._client_connected_at
-                silence = time.time() - base_time
-                retry_interval = min(120, 30 * (2 ** min(self._idle_reconnect_count, 2)))
-                if silence >= retry_interval and (time.time() - self._last_idle_reconnect) >= retry_interval:
-                    self._last_idle_reconnect = time.time()
+                now_ts = time.time()
+                if now_ts - self._last_ping_sent >= 30:
+                    self._last_ping_sent = now_ts
+                    s = load_settings()
+                    sock = self._client_socket
+                    if sock is not None:
+                        self._send_raw(sock, {
+                            "type": "ping",
+                            "pairing_key": (s.get("pairing_key") or "").strip(),
+                            "device_id": s.get("device_id") or "",
+                        })
+                last_srv = self._last_server_packet or self._client_connected_at
+                if (now_ts - last_srv) >= 50 and (now_ts - self._last_idle_reconnect) >= 15:
+                    self._last_idle_reconnect = now_ts
                     self._idle_reconnect_count += 1
-                    _log(f"WATCHDOG: нет данных от партнёра {int(silence)} сек — авто-обновление подключения к серверу (попытка #{self._idle_reconnect_count})")
+                    _log(f"WATCHDOG: сервер не отвечает {int(now_ts - last_srv)} сек — переподключаюсь (попытка #{self._idle_reconnect_count})")
                     self._close_client_socket()
 
             if time.time() - self._last_health_log >= HEALTH_LOG_INTERVAL:
@@ -511,28 +568,18 @@ class NetworkManager:
             return False
 
     def _send_loop(self, sock):
-        while self._running:
+        while self._running and self._client_socket is sock:
+            self._wake_send.clear()
             # Если есть неотправленные сообщения — досылаем
             self._flush_outgoing_queue()
             payload = self._build_payload()
             if not self._send_raw(sock, payload):
                 break
-            time.sleep(2)
+            self._wake_send.wait(3.0)
 
     def _recv_loop(self, conn, label="conn"):
-        # ВАЖНО: буфер держим в БАЙТАХ и декодируем в UTF-8 только уже
-        # полностью собранную строку (после разделителя \n), а не сырой
-        # кусок из recv() как есть. TCP режет поток на пакеты произвольно,
-        # не заботясь о границах символов — если recv(4096) обрывается
-        # ровно посередине многобайтового символа (а кириллица в JSON
-        # почти в каждом пакете), decode() всего чанка целиком падает с
-        # UnicodeDecodeError. Раньше это ловилось общим except как "обрыв
-        # связи" и рвало абсолютно рабочее соединение на пустом месте —
-        # разделитель \n (0x0A) физически не может встретиться внутри
-        # многобайтовой UTF-8 последовательности, так что резать по нему
-        # в байтах всегда безопасно, а декодировать нужно только то, что
-        # уже точно целая строка целиком.
         buf = b""
+        MAX_BUF = 1_048_576  # 1 МБ предел буфера входящей строки
         while self._running:
             try:
                 chunk = conn.recv(4096)
@@ -540,6 +587,9 @@ class NetworkManager:
                     _log(f"{label}: партнёр закрыл соединение штатно (пустой пакет)")
                     break
                 buf += chunk
+                if len(buf) > MAX_BUF:
+                    _log(f"{label}: переполнение буфера входящего пакета (>1МБ) — сбрасываю соединение")
+                    break
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     if not line.strip():
@@ -598,69 +648,130 @@ class NetworkManager:
         except Exception:
             extra_info = None
 
-        return {
+        since_dt = current.get("since")
+        if since_dt is None:
+            since_dt = datetime.now().astimezone()
+        elif since_dt.tzinfo is None:
+            since_dt = since_dt.astimezone()
+
+        online_dt = self.tracker.get_session_start()
+        if online_dt.tzinfo is None:
+            online_dt = online_dt.astimezone()
+
+        pairing_key = (s.get("pairing_key") or "").strip()
+        title_val = current.get("title", "")
+        payload = {
             "type": "activity",
-            # .strip() тут обязателен и должен совпадать с тем, как ключ
-            # сравнивается на приёме (см. _process): там `expected_key`
-            # берётся через .strip(). Если тут отправлять ключ "как есть",
-            # а лишний пробел/перенос строки закрался в settings.json
-            # (типичный случай — скопировали ключ откуда-то с хвостовым
-            # пробелом), то ИМЕННО пакеты этой стороны будут молча
-            # отклоняться другой стороной навсегда, а обратное направление
-            # при этом продолжит работать — получается однонаправленный
-            # обрыв чата, который выглядит как "у меня доходит, у неё нет".
-            "pairing_key": (s.get("pairing_key") or "").strip(),
+            "pairing_key": pairing_key,
             "device_id": s.get("device_id") or "",
             "name": s.get("name") or "Партнёр",
             "gender": s.get("gender") or "male",
             "avatar": s.get("avatar") or "",
-            "app":  current.get("app", "—"),
-            "title": current.get("title", ""),
+            "app": current.get("app", "—"),
+            "title": title_val,
             "category": current.get("category", "other"),
-            "afk":  current.get("afk", False),
+            "afk": current.get("afk", False),
             "status": "afk" if current.get("afk", False) else "active",
-            "since": current.get("since", datetime.now()).isoformat(),
+            "since": since_dt.isoformat(),
             # Моё СОБСТВЕННОЕ время запуска приложения — партнёр покажет
             # у себя именно его как "в сети с", а не момент, когда ОН меня
             # обнаружил (это чинит баг с ложным сбросом времени входа при
             # перезапуске приложения на стороне того, кто СМОТРИТ статус)
-            "online_since": self.tracker.get_session_start().isoformat(),
+            "online_since": online_dt.isoformat(),
             "extra_info": extra_info,
             "history": formatted_history,
+            "supports_e2e": True,
         }
+        if self._partner_supports_e2e and pairing_key:
+            try:
+                from core.crypto import encrypt_json
+                secret = {
+                    "title": title_val,
+                    "extra_info": extra_info,
+                    "history": formatted_history,
+                }
+                payload["enc_v"] = 1
+                payload["enc_payload"] = encrypt_json(secret, pairing_key)
+                payload["title"] = ""
+                payload["extra_info"] = None
+                payload["history"] = []
+            except Exception as e:
+                _log_throttled("e2e_act_enc_err", f"CRYPTO: ошибка шифрования activity: {e}")
+        return payload
         
     def _trigger_flush_outgoing(self):
         """Запускает фоновую отправку накопившихся в очереди сообщений."""
         threading.Thread(target=self._flush_outgoing_queue, daemon=True).start()
 
+    def _prepare_wire_message(self, packet: dict, pairing_key: str, device_id: str) -> dict:
+        wire = dict(packet)
+        wire["pairing_key"] = pairing_key
+        wire["device_id"] = device_id
+        if self._partner_supports_e2e and pairing_key:
+            try:
+                from core.crypto import encrypt_json
+                secret = {
+                    "text": wire.get("text", ""),
+                    "reply_sender": wire.get("reply_sender"),
+                    "reply_text": wire.get("reply_text"),
+                    "sticker": wire.get("sticker"),
+                }
+                wire["enc_v"] = 1
+                wire["enc_payload"] = encrypt_json(secret, pairing_key)
+                wire["text"] = ""
+                wire["reply_sender"] = None
+                wire["reply_text"] = None
+                wire["sticker"] = None
+            except Exception as e:
+                _log_throttled("e2e_msg_enc_err", f"CRYPTO: ошибка шифрования message: {e}")
+        return wire
+
     def _flush_outgoing_queue(self):
         """Высылает все ожидающие сообщения из очереди в текущий рабочий сокет."""
-        sock = self._client_socket
-        if sock is None:
-            return
-
-        with self._outgoing_lock:
-            if not self._outgoing_queue:
+        with self._flush_lock:
+            sock = self._client_socket
+            if sock is None:
                 return
-            to_send = list(self._outgoing_queue)
 
-        sent_uids = []
-        for packet in to_send:
-            cur_sock = self._client_socket
-            if cur_sock is None or cur_sock != sock:
-                break
-            success = self._send_raw(cur_sock, packet)
-            if success:
-                sent_uids.append(packet.get("msg_uid"))
-                self._msgs_sent += 1
-                _log(f"MSG: сообщение успешно передано серверу (uid={packet.get('msg_uid', '')[:8]}...)")
-            else:
-                # Ошибка отправки — сокет закрылся, оставшиеся сообщ. уйдут после переподключения
-                break
-
-        if sent_uids:
             with self._outgoing_lock:
-                self._outgoing_queue = [p for p in self._outgoing_queue if p.get("msg_uid") not in sent_uids]
+                if not self._outgoing_queue:
+                    return
+                to_send = list(self._outgoing_queue)
+
+            s = load_settings()
+            pairing_key = (s.get("pairing_key") or "").strip()
+            device_id = s.get("device_id") or ""
+            if not pairing_key:
+                return
+
+            sent_uids = []
+            for packet in to_send:
+                cur_sock = self._client_socket
+                if cur_sock is None or cur_sock != sock:
+                    break
+                wire_pkt = self._prepare_wire_message(packet, pairing_key, device_id)
+                success = self._send_raw(cur_sock, wire_pkt)
+                if success:
+                    uid = packet.get("msg_uid")
+                    sent_uids.append(uid)
+                    self._msgs_sent += 1
+                    try:
+                        self.chat.mark_delivered(uid)
+                    except Exception:
+                        pass
+                    for cb in list(self._on_delivery):
+                        try:
+                            cb(uid)
+                        except Exception:
+                            pass
+                    _log(f"MSG: сообщение успешно передано серверу (uid={str(uid or '')[:8]}...)")
+                else:
+                    # Ошибка отправки — сокет закрылся, оставшиеся сообщ. уйдут после переподключения
+                    break
+
+            if sent_uids:
+                with self._outgoing_lock:
+                    self._outgoing_queue = [p for p in self._outgoing_queue if p.get("msg_uid") not in sent_uids]
 
     def send_message(self, text, reply_to_uid=None, reply_sender=None, reply_text=None, sticker=None):
         text = (text or "").strip()
@@ -686,7 +797,7 @@ class NetworkManager:
             "sticker": sticker,
         }
 
-        # Сохраняем локально сразу — мгновенный отклик в UI
+        # Сохраняем локально сразу с delivered=0 — мгновенный отклик в UI и защита от потери
         self.chat.add_message(
             sender=packet["sender"],
             text=packet["text"],
@@ -696,6 +807,7 @@ class NetworkManager:
             reply_sender=reply_sender,
             reply_text=packet["reply_text"],
             sticker=sticker,
+            delivered=0,
         )
 
         with self._outgoing_lock:
@@ -783,15 +895,6 @@ class NetworkManager:
             elif packet_type == "partner_offline":
                 self._process_partner_offline(data)
 
-            elif packet_type == "error":
-                _log(f"RELAY ERROR: {data.get('message', 'Неизвестная ошибка сервера')}")
-
-            elif packet_type == "registered":
-                _log(f"RELAY: Успешно зарегистрированы в комнате '{data.get('pairing_key')}' (роль: {data.get('role', 'участник')})")
-
-            elif packet_type == "pong":
-                pass
-
             else:
                 _log_throttled(
                     "unknown_packet_type",
@@ -807,6 +910,19 @@ class NetworkManager:
 
 
     def _process_activity(self, data):
+        self._partner_supports_e2e = bool(data.get("supports_e2e", False))
+        if data.get("enc_v") == 1 and data.get("enc_payload"):
+            pairing_key = (load_settings().get("pairing_key") or "").strip()
+            from core.crypto import decrypt_json
+            dec = decrypt_json(data.get("enc_payload"), pairing_key)
+            if dec is None:
+                _log_throttled("e2e_act_dec_fail", "CRYPTO: не удалось расшифровать activity от партнёра")
+                return
+            data = dict(data)
+            data["title"] = dec.get("title", "")
+            data["extra_info"] = dec.get("extra_info")
+            data["history"] = dec.get("history", [])
+
         with self._lock:
             self.partner_data = data
         self._last_seen = time.time()
@@ -828,12 +944,27 @@ class NetworkManager:
 
 
     def _process_message(self, data):
-        self._last_seen = time.time()
+        if not data.get("offline_queued"):
+            self._last_seen = time.time()
         # Защита от эха: если сообщение пришло от нашего же устройства (например оффлайн буфер)
-        my_dev = (load_settings().get("device_id") or "").strip()
+        s = load_settings()
+        my_dev = (s.get("device_id") or "").strip()
         sender_dev = (data.get("device_id") or "").strip()
         if my_dev and sender_dev and my_dev == sender_dev:
             return
+
+        if data.get("enc_v") == 1 and data.get("enc_payload"):
+            pairing_key = (s.get("pairing_key") or "").strip()
+            from core.crypto import decrypt_json
+            dec = decrypt_json(data.get("enc_payload"), pairing_key)
+            if dec is None:
+                _log_throttled("e2e_msg_dec_fail", "CRYPTO: не удалось расшифровать входящее сообщение")
+                return
+            data = dict(data)
+            data["text"] = dec.get("text", "")
+            data["reply_sender"] = dec.get("reply_sender")
+            data["reply_text"] = dec.get("reply_text")
+            data["sticker"] = dec.get("sticker")
 
         self._msgs_received += 1
         text = data.get("text", "")[:1000]

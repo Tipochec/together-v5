@@ -81,6 +81,10 @@ class _CS2GSIHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
+            if length < 0 or length > 1_048_576:
+                self.send_response(413)
+                self.end_headers()
+                return
             raw = self.rfile.read(length).decode("utf-8", errors="ignore")
             data = json.loads(raw)
             player = data.get("player", {})
@@ -120,8 +124,8 @@ def _install_cs2_cfg():
     """Автоматически находит Steam-библиотеки и прописывает cfg-файл для CS2."""
     try:
         import winreg
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam")
-        steam_path, _ = winreg.QueryValueEx(key, "SteamPath")
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            steam_path, _ = winreg.QueryValueEx(key, "SteamPath")
         if not steam_path or not os.path.isdir(steam_path):
             return
 
@@ -170,10 +174,14 @@ def _install_cs2_cfg():
     except Exception:
         pass
 
+class _ReusableHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
+
 def _run_cs2_server():
     _install_cs2_cfg()
     try:
-        server = HTTPServer(("127.0.0.1", CS2_GSI_PORT), _CS2GSIHandler)
+        server = _ReusableHTTPServer(("127.0.0.1", CS2_GSI_PORT), _CS2GSIHandler)
         server.serve_forever()
     except Exception:
         pass
@@ -316,7 +324,7 @@ def _run_media_worker():
             _media_proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 creationflags=CREATE_NO_WINDOW

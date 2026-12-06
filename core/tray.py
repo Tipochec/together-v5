@@ -15,18 +15,12 @@ except ImportError:
 
 from core.paths import resource_path
 
-# Глобальный флаг для корректного завершения
-_quit_flag = False
-
 
 class TrayApp:
     def __init__(self, tracker, network=None):
         self.tracker = tracker
         self.network = network
         self._icon = None
-        self.tracker.on_change(self._on_activity_change)
-        if network:
-            network.on_status_change(self._on_connection_change)
 
     def run(self):
         from core.paths import is_test_instance
@@ -53,15 +47,10 @@ class TrayApp:
         )
 
     def _on_activity_change(self, activity):
-        if self._icon:
-            # Раньше title менялся на "Together — <статус>" при каждой
-            # смене активности — по просьбе оставляем просто "Together"
-            # в подсказке трея, статус там больше не отображается.
-            self._icon.menu = self._build_menu()
+        pass
 
     def _on_connection_change(self, connected):
-        if self._icon:
-            self._icon.menu = self._build_menu()
+        pass
 
     def _open_window(self, icon=None, item=None):
         cb = getattr(builtins, "_together_open_window", None)

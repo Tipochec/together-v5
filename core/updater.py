@@ -2,6 +2,7 @@
 Модуль автообновления Together через GitHub Releases.
 """
 import os
+import re
 import sys
 import json
 import time
@@ -10,21 +11,42 @@ import threading
 import subprocess
 import urllib.request
 import urllib.error
+import urllib.parse
 
 from core.paths import is_frozen
 from core.version import APP_VERSION, GITHUB_REPO
 
+_ALLOWED_UPDATE_HOSTS = (
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
+
+
+def is_valid_update_url(url: str) -> bool:
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme.lower() != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+        return host in _ALLOWED_UPDATE_HOSTS
+    except Exception:
+        return False
+
 
 def parse_version(v_str):
-    """Преобразует строку версии вроде 'v1.2.3' или '1.2' в кортеж чисел (1, 2, 3)."""
+    """Преобразует строку версии вроде 'v1.2.3' или '1.2.3-beta1' в кортеж чисел (1, 2, 3)."""
     if not v_str:
         return (0, 0, 0)
     cleaned = v_str.strip().lstrip("vV")
     parts = []
     for p in cleaned.split("."):
-        try:
-            parts.append(int(p))
-        except ValueError:
+        m = re.match(r"(\d+)", p.strip())
+        if m:
+            parts.append(int(m.group(1)))
+        else:
             break
     while len(parts) < 3:
         parts.append(0)
@@ -110,6 +132,12 @@ def apply_update(download_url, progress_callback=None):
     Скачивает обновление по download_url и запускает процесс самозамены.
     Если запущено не из .exe (dev-режим), скачивает файл и сообщает об этом.
     """
+    if not is_valid_update_url(download_url):
+        return {
+            "success": False,
+            "error": "Недопустимый источник обновления (разрешён только официальный GitHub Releases)",
+        }
+
     target_exe = os.path.abspath(sys.executable)
     temp_dir = tempfile.gettempdir()
     download_target = os.path.join(temp_dir, f"Together_update_{int(time.time())}.exe")
@@ -171,9 +199,16 @@ def apply_update(download_url, progress_callback=None):
 chcp 65001 >nul
 echo Обновление Together...
 timeout /t 2 /nobreak >nul
+set /a tries=0
 :retry
+set /a tries+=1
 move /y "{download_target}" "{target_exe}" >nul 2>&1
 if errorlevel 1 (
+    if %tries% geq 30 (
+        del "{download_target}" >nul 2>&1
+        del "%~f0"
+        exit /b 1
+    )
     timeout /t 1 /nobreak >nul
     goto retry
 )

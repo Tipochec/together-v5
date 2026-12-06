@@ -9,6 +9,8 @@ Together Relay, Offline Buffer & Live Monitoring Server.
 5. Встроенный веб-дашборд (Web Monitoring Dashboard) на порту 39720.
 """
 import asyncio
+import contextlib
+import hmac
 import json
 import logging
 import sqlite3
@@ -21,7 +23,8 @@ PORT = 39722             # Порт для клиентов Together (TCP)
 DASHBOARD_PORT = 39720   # Порт веб-дашборда (HTTP)
 HOST = "0.0.0.0"
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.db")
-DASHBOARD_PASS = "together2026"  # Пароль для входа в дашборд
+# Пароль задаётся через переменную окружения TOGETHER_DASHBOARD_PASS (не хранится в открытом коде)
+DASHBOARD_PASS = os.environ.get("TOGETHER_DASHBOARD_PASS", "").strip()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,6 +36,7 @@ logging.basicConfig(
 # ROOM_CLIENTS[room_key] = { device_id: { "writer": writer, "ip": ip, "name": name, "version": ver, "since": time.time() } }
 ROOM_CLIENTS = {}
 WRITER_TO_CLIENT = {}
+PACKET_COUNTS_BUFFER = {}  # device_id -> {room_key, user_name, app_version, ip_address, count}
 
 # Глобальные счетчики сессии:
 SERVER_START_TIME = time.time()
@@ -44,9 +48,32 @@ STATS_COUNTERS = {
 }
 
 
+def mask_room_key(key: str) -> str:
+    """Маскирует секретный ключ комнаты в интерфейсе мониторинга."""
+    if not key:
+        return "—"
+    if len(key) <= 8:
+        return "****"
+    if key.startswith("tgt-") and len(key) > 10:
+        return f"tgt-****-{key[-4:]}"
+    return f"{key[:3]}****{key[-4:]}"
+
+
+@contextlib.contextmanager
+def _db_conn(timeout=10.0):
+    conn = sqlite3.connect(DB_FILE, timeout=timeout)
+    try:
+        yield conn
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def init_db():
     try:
-        with sqlite3.connect(DB_FILE, timeout=20.0) as conn:
+        with _db_conn(timeout=20.0) as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA busy_timeout = 15000;")
@@ -69,6 +96,9 @@ def init_db():
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            existing_off_cols = {r[1] for r in conn.execute("PRAGMA table_info(offline_messages)").fetchall()}
+            if "sender_device_id" not in existing_off_cols:
+                conn.execute("ALTER TABLE offline_messages ADD COLUMN sender_device_id TEXT")
             # Таблица детальной информации об устройствах и пользователях
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS devices (
@@ -105,7 +135,7 @@ def init_db():
 
 def log_event(event_type: str, ip: str, details: str):
     try:
-        with sqlite3.connect(DB_FILE, timeout=10.0) as conn:
+        with _db_conn(timeout=10.0) as conn:
             conn.execute(
                 "INSERT INTO audit_events (event_type, ip, details) VALUES (?, ?, ?)",
                 (event_type, ip, details)
@@ -122,7 +152,7 @@ def update_device_record(device_id: str, room_key: str, user_name: str = None, a
         return
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
-        with sqlite3.connect(DB_FILE, timeout=10.0) as conn:
+        with _db_conn(timeout=10.0) as conn:
             cur = conn.cursor()
             cur.execute("SELECT device_id, user_name, app_version, ip_address, packets_count FROM devices WHERE device_id = ?", (device_id,))
             row = cur.fetchone()
@@ -146,12 +176,52 @@ def update_device_record(device_id: str, room_key: str, user_name: str = None, a
         logging.warning(f"Ошибка обновления статистики устройства {device_id}: {e}")
 
 
+def buffer_device_packet(device_id: str, room_key: str, user_name: str = None, app_version: str = None, ip_address: str = None, inc: int = 1):
+    if not device_id or not room_key:
+        return
+    entry = PACKET_COUNTS_BUFFER.get(device_id)
+    if entry is None:
+        PACKET_COUNTS_BUFFER[device_id] = {
+            "room_key": room_key,
+            "user_name": user_name,
+            "app_version": app_version,
+            "ip_address": ip_address,
+            "count": inc,
+        }
+    else:
+        entry["room_key"] = room_key
+        if user_name:
+            entry["user_name"] = user_name
+        if app_version:
+            entry["app_version"] = app_version
+        if ip_address:
+            entry["ip_address"] = ip_address
+        entry["count"] += inc
+
+
+def flush_device_stats(snapshot=None):
+    if snapshot is None:
+        if not PACKET_COUNTS_BUFFER:
+            return
+        snapshot = dict(PACKET_COUNTS_BUFFER)
+        PACKET_COUNTS_BUFFER.clear()
+    for dev_id, info in snapshot.items():
+        update_device_record(
+            dev_id,
+            info["room_key"],
+            info.get("user_name"),
+            info.get("app_version"),
+            info.get("ip_address"),
+            inc_packets=info.get("count", 0),
+        )
+
+
 def authorize_device(room_key: str, device_id: str) -> bool:
     if not room_key or not device_id:
         return False
 
     try:
-        with sqlite3.connect(DB_FILE, timeout=10.0) as conn:
+        with _db_conn(timeout=10.0) as conn:
             cur = conn.cursor()
             cur.execute("SELECT device_id FROM room_devices WHERE room_key = ?", (room_key,))
             devices = [row[0] for row in cur.fetchall()]
@@ -162,7 +232,7 @@ def authorize_device(room_key: str, device_id: str) -> bool:
             if len(devices) < 2:
                 cur.execute("INSERT OR IGNORE INTO room_devices (room_key, device_id) VALUES (?, ?)", (room_key, device_id))
                 conn.commit()
-                logging.info(f"Устройство {device_id} привязано к комнате '{room_key}' (устройств: {len(devices) + 1}/2)")
+                logging.info(f"Устройство {device_id} привязано к комнате '{mask_room_key(room_key)}' (устройств: {len(devices) + 1}/2)")
                 return True
 
             return False
@@ -177,7 +247,7 @@ def authorize_device(room_key: str, device_id: str) -> bool:
 
 def get_room_devices(room_key: str):
     try:
-        with sqlite3.connect(DB_FILE, timeout=10.0) as conn:
+        with _db_conn(timeout=10.0) as conn:
             cur = conn.cursor()
             cur.execute("SELECT device_id FROM room_devices WHERE room_key = ?", (room_key,))
             return [row[0] for row in cur.fetchall()]
@@ -186,37 +256,46 @@ def get_room_devices(room_key: str):
         return list(ROOM_CLIENTS.get(room_key, {}).keys())
 
 
-def save_offline_message(room_key: str, target_device_id: str, payload_str: str):
+def save_offline_message(room_key: str, target_device_id: str, payload_str: str, sender_device_id: str = None):
     try:
-        with sqlite3.connect(DB_FILE, timeout=10.0) as conn:
+        with _db_conn(timeout=10.0) as conn:
             conn.execute(
-                "INSERT INTO offline_messages (room_key, target_device_id, payload) VALUES (?, ?, ?)",
-                (room_key, target_device_id, payload_str)
+                "INSERT INTO offline_messages (room_key, target_device_id, sender_device_id, payload) VALUES (?, ?, ?, ?)",
+                (room_key, target_device_id, sender_device_id, payload_str)
             )
             conn.commit()
     except Exception as e:
         logging.error(f"Ошибка БД в save_offline_message: {e}")
 
 
-def fetch_and_clear_offline_messages(room_key: str, device_id: str):
-    messages = []
+def fetch_offline_messages(room_key: str, device_id: str):
+    """Читает оффлайн-сообщения, не удаляя их до подтверждения отправки в сокет."""
+    rows = []
     try:
-        with sqlite3.connect(DB_FILE, timeout=10.0) as conn:
+        with _db_conn(timeout=10.0) as conn:
             cur = conn.cursor()
             cur.execute("""
                 SELECT id, payload FROM offline_messages
-                WHERE room_key = ? AND (target_device_id = ? OR target_device_id IS NULL OR target_device_id = '')
+                WHERE room_key = ?
+                  AND (sender_device_id IS NULL OR sender_device_id != ?)
+                  AND (target_device_id = ? OR target_device_id IS NULL OR target_device_id = '')
                 ORDER BY id ASC
-            """, (room_key, device_id))
+            """, (room_key, device_id, device_id))
             rows = cur.fetchall()
-            if rows:
-                ids = [r[0] for r in rows]
-                messages = [r[1] for r in rows]
-                cur.execute(f"DELETE FROM offline_messages WHERE id IN ({','.join(['?']*len(ids))})", ids)
-                conn.commit()
     except Exception as e:
-        logging.error(f"Ошибка БД в fetch_and_clear_offline_messages: {e}")
-    return messages
+        logging.error(f"Ошибка БД в fetch_offline_messages: {e}")
+    return rows
+
+
+def delete_offline_messages(ids):
+    if not ids:
+        return
+    try:
+        with _db_conn(timeout=10.0) as conn:
+            conn.execute(f"DELETE FROM offline_messages WHERE id IN ({','.join(['?']*len(ids))})", ids)
+            conn.commit()
+    except Exception as e:
+        logging.error(f"Ошибка БД в delete_offline_messages: {e}")
 
 
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -270,7 +349,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
                 # Отвязываем от старой комнаты при смене
                 if current_room and current_room in ROOM_CLIENTS:
-                    ROOM_CLIENTS[current_room].pop(current_device, None)
+                    old_entry = ROOM_CLIENTS[current_room].get(current_device)
+                    if old_entry and old_entry.get("writer") is writer:
+                        ROOM_CLIENTS[current_room].pop(current_device, None)
 
                 current_room = room_key
                 current_device = device_id
@@ -285,8 +366,8 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 }
                 WRITER_TO_CLIENT[writer] = (current_room, current_device)
 
-                update_device_record(current_device, current_room, user_name, app_version, peer_ip, inc_packets=1)
-                log_event("connect", peer_ip, f"Вошел пользователь '{user_name or 'Пользователь'}' (v{app_version or '?'}) в комнату '{current_room}'")
+                await asyncio.to_thread(update_device_record, current_device, current_room, user_name, app_version, peer_ip, 1)
+                await asyncio.to_thread(log_event, "connect", peer_ip, f"Вошел пользователь '{user_name or 'Пользователь'}' (v{app_version or '?'}) в комнату '{mask_room_key(current_room)}'")
 
                 reg_confirm = json.dumps({
                     "type": "registered",
@@ -296,19 +377,29 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 writer.write(reg_confirm.encode("utf-8"))
                 await writer.drain()
 
-                # Доставка накопившихся оффлайн-сообщений
-                queued_msgs = fetch_and_clear_offline_messages(current_room, current_device)
-                if queued_msgs:
-                    logging.info(f"Доставляем {len(queued_msgs)} оффлайн-сообщений устройству {current_device}")
-                    for qm in queued_msgs:
-                        writer.write((qm + "\n").encode("utf-8"))
+                # Доставка накопившихся оффлайн-сообщений (удаляем ТОЛЬКО после успешного drain)
+                queued_rows = await asyncio.to_thread(fetch_offline_messages, current_room, current_device)
+                if queued_rows:
+                    logging.info(f"Доставляем {len(queued_rows)} оффлайн-сообщений устройству {current_device}")
+                    delivered_ids = []
+                    for msg_id, qm in queued_rows:
+                        try:
+                            q_obj = json.loads(qm)
+                            q_obj["offline_queued"] = True
+                            out_line = json.dumps(q_obj, ensure_ascii=False) + "\n"
+                        except Exception:
+                            out_line = qm + "\n"
+                        writer.write(out_line.encode("utf-8"))
+                        delivered_ids.append(msg_id)
                     await writer.drain()
+                    await asyncio.to_thread(delete_offline_messages, delivered_ids)
 
-            # Обновляем метаданные и запись в БД
+            # Обновляем метаданные в памяти и буферизуем статистику (без синхронного I/O на каждый пакет)
             if current_room and current_device:
                 if current_room not in ROOM_CLIENTS:
                     ROOM_CLIENTS[current_room] = {}
                 if current_device in ROOM_CLIENTS[current_room]:
+                    ROOM_CLIENTS[current_room][current_device]["writer"] = writer
                     if user_name:
                         ROOM_CLIENTS[current_room][current_device]["name"] = user_name
                     if app_version:
@@ -322,7 +413,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                         "since": time.time()
                     }
                 WRITER_TO_CLIENT[writer] = (current_room, current_device)
-                update_device_record(current_device, current_room, user_name, app_version, peer_ip, inc_packets=1)
+                buffer_device_packet(current_device, current_room, user_name, app_version, peer_ip, inc=1)
 
             # Обработка ping/pong
             if msg_type == "ping":
@@ -356,18 +447,18 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                                 pass
 
                 if not sent_to_online:
-                    known_devices = get_room_devices(current_room)
+                    known_devices = await asyncio.to_thread(get_room_devices, current_room)
                     partner_dev = next((d for d in known_devices if d != current_device), None)
-                    save_offline_message(current_room, partner_dev, payload_str)
-                    log_event("message", peer_ip, f"Сообщение сохранено в оффлайн-буфер для комнаты '{current_room}'")
+                    await asyncio.to_thread(save_offline_message, current_room, partner_dev, payload_str, current_device)
+                    await asyncio.to_thread(log_event, "message", peer_ip, f"Сообщение сохранено в оффлайн-буфер для комнаты '{mask_room_key(current_room)}'")
                 else:
-                    log_event("message", peer_ip, f"Сообщение переслано онлайн-партнёру в комнате '{current_room}'")
+                    await asyncio.to_thread(log_event, "message", peer_ip, f"Сообщение переслано онлайн-партнёру в комнате '{mask_room_key(current_room)}'")
 
             # Ретрансляция активности и сердечек
             elif current_room and current_room in ROOM_CLIENTS:
                 if msg_type == "heart":
                     STATS_COUNTERS["total_hearts"] += 1
-                    log_event("heart", peer_ip, f"Сердечко (ОХАЁ) от '{user_name or '?'}' в комнате '{current_room}'")
+                    await asyncio.to_thread(log_event, "heart", peer_ip, f"Сердечко (ОХАЁ) от '{user_name or '?'}' в комнате '{mask_room_key(current_room)}'")
                 elif msg_type == "activity":
                     STATS_COUNTERS["total_activities"] += 1
 
@@ -394,21 +485,24 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         if writer in WRITER_TO_CLIENT:
             c_room, c_dev = WRITER_TO_CLIENT.pop(writer)
             if c_room in ROOM_CLIENTS:
-                ROOM_CLIENTS[c_room].pop(c_dev, None)
-                offline_notice = (json.dumps({
-                    "type": "partner_offline",
-                    "pairing_key": c_room,
-                    "device_id": c_dev
-                }) + "\n").encode("utf-8")
-                for dev_info in list(ROOM_CLIENTS[c_room].values()):
-                    try:
-                        dev_info["writer"].write(offline_notice)
-                        await dev_info["writer"].drain()
-                    except Exception:
-                        pass
-                if not ROOM_CLIENTS[c_room]:
-                    del ROOM_CLIENTS[c_room]
-                log_event("disconnect", peer_ip, f"Отключился dev={c_dev} из комнаты '{c_room}'")
+                cur_entry = ROOM_CLIENTS[c_room].get(c_dev)
+                # Удаляем ТОЛЬКО если этот writer ещё актуален (защита от гонки при переподключении)
+                if cur_entry and cur_entry.get("writer") is writer:
+                    ROOM_CLIENTS[c_room].pop(c_dev, None)
+                    offline_notice = (json.dumps({
+                        "type": "partner_offline",
+                        "pairing_key": c_room,
+                        "device_id": c_dev
+                    }) + "\n").encode("utf-8")
+                    for dev_info in list(ROOM_CLIENTS[c_room].values()):
+                        try:
+                            dev_info["writer"].write(offline_notice)
+                            await dev_info["writer"].drain()
+                        except Exception:
+                            pass
+                    if not ROOM_CLIENTS[c_room]:
+                        del ROOM_CLIENTS[c_room]
+                    await asyncio.to_thread(log_event, "disconnect", peer_ip, f"Отключился dev={c_dev} из комнаты '{mask_room_key(c_room)}'")
 
         try:
             writer.close()
@@ -430,7 +524,7 @@ def get_stats_data():
     total_rooms = active_rooms
 
     try:
-        with sqlite3.connect(DB_FILE, timeout=5.0) as conn:
+        with _db_conn(timeout=5.0) as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.cursor()
             cur.execute("SELECT * FROM devices ORDER BY last_seen DESC LIMIT 100")
@@ -441,6 +535,7 @@ def get_stats_data():
                 # Проверяем, онлайн ли устройство прямо сейчас
                 is_online = bool(room in ROOM_CLIENTS and dev_id in ROOM_CLIENTS[room])
                 d["is_online"] = is_online
+                d["room_key"] = mask_room_key(room or "")
                 if is_online:
                     info = ROOM_CLIENTS[room][dev_id]
                     d["online_sec"] = int(time.time() - info.get("since", time.time()))
@@ -448,6 +543,8 @@ def get_stats_data():
                 else:
                     d["online_sec"] = 0
                     d["current_ip"] = d.get("ip_address")
+                if dev_id in PACKET_COUNTS_BUFFER:
+                    d["packets_count"] = (d.get("packets_count") or 0) + PACKET_COUNTS_BUFFER[dev_id].get("count", 0)
                 devices_list.append(d)
 
             cur.execute("SELECT * FROM audit_events ORDER BY id DESC LIMIT 30")
@@ -463,7 +560,7 @@ def get_stats_data():
             for d_id, d_info in devs.items():
                 devices_list.append({
                     "device_id": d_id,
-                    "room_key": r_key,
+                    "room_key": mask_room_key(r_key),
                     "user_name": d_info.get("name", "Пользователь"),
                     "app_version": d_info.get("version", "?"),
                     "ip_address": d_info.get("ip", "-"),
@@ -616,7 +713,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <th>Версия</th>
               <th>IP-адрес</th>
               <th>Комната</th>
-              <th>Сообщений</th>
+              <th>Пакетов</th>
               <th>Последняя активность</th>
             </tr>
           </thead>
@@ -673,7 +770,9 @@ function showDashboard() {
 
 async function fetchStats(pass) {
   try {
-    const res = await fetch('/api/stats?pass=' + encodeURIComponent(pass));
+    const res = await fetch('/api/stats', {
+      headers: { 'X-Dashboard-Pass': pass }
+    });
     if (res.status === 200) {
       const data = await res.json();
       renderStats(data);
@@ -719,8 +818,9 @@ function renderStats(d) {
   if (d.events && d.events.length) {
     feed.innerHTML = d.events.map(ev => {
       const timeStr = (ev.created_at || '').split(' ')[1] || ev.created_at;
-      return `<div class="event-item ${ev.event_type}">
-        <span class="event-time">${timeStr}</span>
+      const evType = String(ev.event_type || '').replace(/[^a-z0-9_-]/gi, '');
+      return `<div class="event-item ${evType}">
+        <span class="event-time">${escapeHtml(timeStr)}</span>
         <span class="event-ip">${escapeHtml(ev.ip || '')}</span>
         <span class="event-desc">${escapeHtml(ev.details || '')}</span>
       </div>`;
@@ -756,22 +856,20 @@ if (_authKey) {
 
 async def handle_http_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     try:
-        req_line = await reader.readline()
+        req_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
         if not req_line:
-            writer.close()
             return
         
         parts = req_line.decode("utf-8", errors="ignore").split()
         if len(parts) < 2:
-            writer.close()
             return
 
         method, path = parts[0], parts[1]
         
-        # Считываем оставшиеся заголовки
+        # Считываем оставшиеся заголовки (с лимитом и таймаутом)
         headers = {}
-        while True:
-            line = await reader.readline()
+        for _ in range(64):
+            line = await asyncio.wait_for(reader.readline(), timeout=10.0)
             if not line or line in (b"\r\n", b"\n"):
                 break
             h_line = line.decode("utf-8", errors="ignore")
@@ -784,13 +882,25 @@ async def handle_http_client(reader: asyncio.StreamReader, writer: asyncio.Strea
 
         # Обработка /api/stats
         if parsed.path == "/api/stats":
-            pass_provided = qparams.get("pass", [""])[0]
-            if pass_provided != DASHBOARD_PASS:
-                resp = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\": \"Invalid password\"}"
+            if not DASHBOARD_PASS:
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Connection: close\r\n\r\n"
+                    + json.dumps({"error": "TOGETHER_DASHBOARD_PASS is not configured on server"}, ensure_ascii=False).encode("utf-8")
+                )
+                writer.write(resp)
+                await writer.drain()
+                return
+
+            pass_provided = headers.get("x-dashboard-pass") or qparams.get("pass", [""])[0]
+            if not hmac.compare_digest(pass_provided, DASHBOARD_PASS):
+                resp = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\": \"Invalid password\"}"
                 writer.write(resp)
                 await writer.drain()
             else:
-                data = json.dumps(get_stats_data(), ensure_ascii=False).encode("utf-8")
+                stats_obj = await asyncio.to_thread(get_stats_data)
+                data = json.dumps(stats_obj, ensure_ascii=False).encode("utf-8")
                 header = f"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n"
                 writer.write(header.encode("utf-8") + data)
                 await writer.drain()
@@ -802,6 +912,8 @@ async def handle_http_client(reader: asyncio.StreamReader, writer: asyncio.Strea
             writer.write(header.encode("utf-8") + html_bytes)
             await writer.drain()
 
+    except asyncio.TimeoutError:
+        pass
     except Exception as err:
         logging.warning(f"Ошибка HTTP-клиента дашборда: {err}")
     finally:
@@ -812,11 +924,24 @@ async def handle_http_client(reader: asyncio.StreamReader, writer: asyncio.Strea
             pass
 
 
+async def _flush_devices_loop():
+    """Периодически сбрасывает накопленные счетчики пакетов устройств в SQLite."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if PACKET_COUNTS_BUFFER:
+                snapshot = dict(PACKET_COUNTS_BUFFER)
+                PACKET_COUNTS_BUFFER.clear()
+                await asyncio.to_thread(flush_device_stats, snapshot)
+        except Exception as e:
+            logging.warning(f"Ошибка фонового сброса статистики устройств: {e}")
+
+
 async def main():
     init_db()
     
-    # 1. Запуск TCP Relay Server
-    relay_server = await asyncio.start_server(handle_client, HOST, PORT)
+    # 1. Запуск TCP Relay Server (лимит строки 512 КБ для крупных пакетов с аватаркой/историей)
+    relay_server = await asyncio.start_server(handle_client, HOST, PORT, limit=512 * 1024)
     relay_addrs = ", ".join(str(s.getsockname()) for s in relay_server.sockets)
     logging.info(f"Together TCP Relay Server запущен на {relay_addrs}")
 
@@ -828,7 +953,8 @@ async def main():
     async with relay_server, dash_server:
         await asyncio.gather(
             relay_server.serve_forever(),
-            dash_server.serve_forever()
+            dash_server.serve_forever(),
+            _flush_devices_loop(),
         )
 
 

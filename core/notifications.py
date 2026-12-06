@@ -29,43 +29,58 @@ _VOL_CHAT_PATH = data_path("alarm_vol.wav")
 _VOL_HEART_PATH = data_path("heart_vol.wav")
 
 _sound_lock = threading.Lock()
+_wav_lock = threading.Lock()
 _last_chat_sound_time = 0.0
 _last_heart_sound_time = 0.0
 
 
 def _generate_scaled_wav(src_path: str, dst_path: str, volume_pct: int) -> bool:
-    """Генерирует масштабированный по громкости WAV-файл."""
+    """Генерирует масштабированный по громкости WAV-файл атомарно и потокобезопасно."""
     if volume_pct <= 0 or not os.path.isfile(src_path):
         return False
 
-    if volume_pct >= 100:
+    tmp_path = f"{dst_path}.tmp.{threading.get_ident()}"
+    with _wav_lock:
         try:
-            with open(src_path, "rb") as sf, open(dst_path, "wb") as df:
-                df.write(sf.read())
+            if volume_pct >= 100:
+                with open(src_path, "rb") as sf, open(tmp_path, "wb") as df:
+                    df.write(sf.read())
+                os.replace(tmp_path, dst_path)
+                return True
+
+            with wave.open(src_path, "rb") as w:
+                params = w.getparams()
+                raw_frames = w.readframes(w.getnframes())
+
+            if params.sampwidth != 2:
+                # Не 16-бит PCM — не искажаем байты, просто копируем оригинал
+                with open(src_path, "rb") as sf, open(tmp_path, "wb") as df:
+                    df.write(sf.read())
+                os.replace(tmp_path, dst_path)
+                return True
+
+            samples = array.array("h", raw_frames)
+            factor = max(0.0, min(1.0, volume_pct / 100.0))
+            for i in range(len(samples)):
+                samples[i] = int(samples[i] * factor)
+
+            with wave.open(tmp_path, "wb") as ow:
+                ow.setparams(params)
+                ow.writeframes(samples.tobytes())
+            os.replace(tmp_path, dst_path)
             return True
-        except Exception:
+        except PermissionError:
+            # Файл занят текущим воспроизведением — используем существующий
+            return os.path.isfile(dst_path)
+        except Exception as e:
+            print(f"Error generating scaled wav for {src_path}: {e}")
             return False
-
-    try:
-        with wave.open(src_path, "rb") as w:
-            params = w.getparams()
-            raw_frames = w.readframes(w.getnframes())
-
-        samples = array.array("h", raw_frames)
-        factor = max(0.0, min(1.0, volume_pct / 100.0))
-        for i in range(len(samples)):
-            samples[i] = int(samples[i] * factor)
-
-        with wave.open(dst_path, "wb") as ow:
-            ow.setparams(params)
-            ow.writeframes(samples.tobytes())
-        return True
-    except PermissionError:
-        # Файл занят текущим воспроизведением — используем существующий
-        return os.path.isfile(dst_path)
-    except Exception as e:
-        print(f"Error generating scaled wav for {src_path}: {e}")
-        return False
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
 
 
 def get_chat_volume() -> int:
@@ -157,6 +172,6 @@ def play_heart_sound(volume_pct: int = None):
         play_path = _VOL_HEART_PATH if os.path.isfile(_VOL_HEART_PATH) else _ORIG_HEART_PATH
 
     try:
-        winsound.PlaySound(play_path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        winsound.PlaySound(play_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
     except Exception as e:
         print(f"play_heart_sound error: {e}")

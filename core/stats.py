@@ -6,9 +6,10 @@
 import sqlite3
 import os
 import threading
+import time
 import ctypes
 import ctypes.wintypes
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from core.paths import data_path
 
 DB_PATH = data_path("stats.db")
@@ -44,11 +45,9 @@ def _extra_ignore_processes():
     (например RVRVPNFUI), не трогая код.
     """
     try:
-        import json
-        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
-            s = json.load(f)
+        s = _load_settings_dict()
         extra = s.get("extra_ignore_processes", [])
-        return {p.strip().lower() for p in extra if p.strip()}
+        return {p.strip().lower() for p in extra if isinstance(p, str) and p.strip()}
     except Exception:
         return set()
 
@@ -70,6 +69,7 @@ def get_db():
 
 def init_db():
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS app_time (
                 id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -134,6 +134,32 @@ def delete_app_customization(app_name):
         _save_settings_dict(s)
 
 
+def get_excluded_apps():
+    """Возвращает список приложений, вручную исключённых из статистики."""
+    custom = get_app_customizations()
+    out = []
+    for app_name, entry in custom.items():
+        if isinstance(entry, dict) and entry.get("excluded"):
+            out.append({
+                "app": app_name,
+                "display_name": entry.get("display_name") or app_name,
+            })
+    out.sort(key=lambda x: x["display_name"].lower())
+    return out
+
+
+def restore_excluded_app(app_name):
+    """Снимает флаг excluded с приложения, не трогая остальные настройки."""
+    s = _load_settings_dict()
+    custom = s.get("app_customizations", {}) or {}
+    if app_name in custom and isinstance(custom[app_name], dict):
+        custom[app_name]["excluded"] = False
+        s["app_customizations"] = custom
+        _save_settings_dict(s)
+        return True
+    return False
+
+
 def apply_customizations(rows):
     """
     Накладывает пользовательские переименование/цвет/категорию на список
@@ -160,14 +186,49 @@ def apply_customizations(rows):
     return out
 
 
+def _get_exe_path_for_pid(pid_value: int) -> str:
+    """Получает полный путь .exe по PID, включая процессы с повышенными правами."""
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    handle = None
+    try:
+        handle = kernel32.OpenProcess(0x1000, False, pid_value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = ctypes.wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(sz)):
+                if buf.value:
+                    return buf.value
+            kernel32.CloseHandle(handle)
+            handle = None
+
+        handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid_value)
+        if not handle:
+            return ""
+        buf = ctypes.create_unicode_buffer(1024)
+        sz = ctypes.wintypes.DWORD(1024)
+        psapi.GetModuleFileNameExW(handle, None, buf, sz)
+        return buf.value or ""
+    except Exception:
+        return ""
+    finally:
+        if handle:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+
+
 class StatsTracker:
     def __init__(self, tracker):
         self.tracker = tracker  # нужен только для AFK проверки
         self._running = False
+        self._pending_lock = threading.Lock()
+        self._pending_counts = {}  # (date_str, app_name, category) -> seconds
+        self._last_flush = time.time()
         init_db()
 
     def start(self):
-        import time
         self._running = True
         while self._running:
             try:
@@ -176,13 +237,48 @@ class StatsTracker:
                 if not current.get("afk", False):
                     apps = self._get_open_apps()
                     if apps:
-                        self._record_batch(apps)
+                        self._accumulate_batch(apps)
             except Exception:
                 pass
+
+            if time.time() - self._last_flush >= 10:
+                self._flush_pending()
             time.sleep(1)
 
     def stop(self):
         self._running = False
+        self._flush_pending()
+
+    def _accumulate_batch(self, apps):
+        today = date.today().isoformat()
+        with self._pending_lock:
+            for app_name, category in apps.items():
+                key = (today, app_name, category)
+                self._pending_counts[key] = self._pending_counts.get(key, 0) + 1
+
+    def _flush_pending(self):
+        with self._pending_lock:
+            if not self._pending_counts:
+                self._last_flush = time.time()
+                return
+            batch = self._pending_counts
+            self._pending_counts = {}
+            self._last_flush = time.time()
+
+        try:
+            with get_db() as conn:
+                for (day_str, app_name, category), secs in batch.items():
+                    conn.execute("""
+                        INSERT INTO app_time (date, app, category, seconds)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(date, app) DO UPDATE SET seconds = seconds + excluded.seconds
+                    """, (day_str, app_name, category, secs))
+                conn.commit()
+        except Exception:
+            # Возвращаем в буфер, чтобы не потерять при временной блокировке БД
+            with self._pending_lock:
+                for k, v in batch.items():
+                    self._pending_counts[k] = self._pending_counts.get(k, 0) + v
 
     def _get_open_apps(self):
         """
@@ -190,13 +286,12 @@ class StatsTracker:
         Использует EnumWindows чтобы получить все видимые окна.
         """
         found = {}  # app_name → category
+        customizations = get_app_customizations()
         ignore_extra = _extra_ignore_processes()
-        excluded_apps = {name for name, c in get_app_customizations().items()
-                          if c.get("excluded")}
+        excluded_apps = {name for name, c in customizations.items()
+                          if isinstance(c, dict) and c.get("excluded")}
 
         user32  = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        psapi   = ctypes.windll.psapi
 
         def enum_callback(hwnd, _):
             try:
@@ -224,16 +319,7 @@ class StatsTracker:
                 pid = ctypes.wintypes.DWORD()
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
 
-                # Получаем имя процесса
-                handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid.value)
-                if not handle:
-                    return True
-                buf = ctypes.create_unicode_buffer(260)
-                sz  = ctypes.wintypes.DWORD(260)
-                psapi.GetModuleFileNameExW(handle, None, buf, sz)
-                kernel32.CloseHandle(handle)
-
-                full_exe_path = buf.value if buf.value else ""
+                full_exe_path = _get_exe_path_for_pid(pid.value)
                 proc = os.path.basename(full_exe_path).lower() if full_exe_path else ""
                 if not proc or proc in IGNORE_PROCESSES or proc in ignore_extra:
                     return True
@@ -246,7 +332,7 @@ class StatsTracker:
                 if app_name not in found:
                     if app_name in excluded_apps:
                         return True
-                    found[app_name] = self._get_category(app_name, full_exe_path)
+                    found[app_name] = self._get_category(app_name, full_exe_path, customizations)
 
             except Exception:
                 pass
@@ -258,7 +344,7 @@ class StatsTracker:
 
         return found
 
-    def _get_category(self, app_name, exe_path=""):
+    def _get_category(self, app_name, exe_path="", customizations=None):
         """
         Категория:
         1. Ручная настройка пользователя (высший приоритет)
@@ -266,8 +352,10 @@ class StatsTracker:
         3. Умная эвристика (пути Steam/Epic/игры + метаданные .exe)
         4. "other" по умолчанию
         """
-        custom = get_app_customizations().get(app_name)
-        if custom and custom.get("category"):
+        if customizations is None:
+            customizations = get_app_customizations()
+        custom = customizations.get(app_name)
+        if isinstance(custom, dict) and custom.get("category"):
             return custom["category"]
 
         known = CATEGORIES.get(app_name)
@@ -285,23 +373,13 @@ class StatsTracker:
         """
         Диагностика — показывает ВСЕ видимые окна с их процессами,
         даже те что отфильтрованы. Помогает понять почему что-то не попадает.
-
-        Раньше здесь проверялись только "базовый список игнора" и
-        extra_ignore_processes — приложение, исключённое через кнопку в
-        самой статистике (см. get_app_customizations), продолжало
-        показываться тут как "учтено", хотя реально уже не записывалось в
-        БД (см. excluded_apps в _get_open_apps выше) — сканер просто не
-        знал про этот, более новый способ исключения. Теперь разрешаем то
-        же самое читаемое имя приложения (APP_NAMES/капитализация), что и
-        основной цикл учёта, и сверяемся с тем же списком исключённых.
         """
         results = []
         user32   = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        psapi    = ctypes.windll.psapi
+        customizations = get_app_customizations()
         ignore_extra = _extra_ignore_processes()
-        excluded_apps = {name for name, c in get_app_customizations().items()
-                          if c.get("excluded")}
+        excluded_apps = {name for name, c in customizations.items()
+                          if isinstance(c, dict) and c.get("excluded")}
 
         def enum_callback(hwnd, _):
             try:
@@ -321,14 +399,8 @@ class StatsTracker:
 
                 pid = ctypes.wintypes.DWORD()
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid.value)
-                proc = "?"
-                if handle:
-                    buf2 = ctypes.create_unicode_buffer(260)
-                    sz   = ctypes.wintypes.DWORD(260)
-                    psapi.GetModuleFileNameExW(handle, None, buf2, sz)
-                    kernel32.CloseHandle(handle)
-                    proc = os.path.basename(buf2.value).lower() if buf2.value else "?"
+                full_exe_path = _get_exe_path_for_pid(pid.value)
+                proc = os.path.basename(full_exe_path).lower() if full_exe_path else "?"
 
                 app_name = APP_NAMES.get(proc)
                 if not app_name and proc not in ("?", ""):
@@ -363,9 +435,12 @@ class StatsTracker:
     def delete_app(self, app_name):
         """
         Удаляет ВСЕ строки приложения из статистики — за все дни, что есть
-        в базе, а не только за сегодня (раньше такой возможности не было
-        вовсе). app_time хранит по одной строке на (дата, приложение), так
-        что просто чистим все строки с этим именем."""
+        в базе, а не только за сегодня.
+        """
+        with self._pending_lock:
+            self._pending_counts = {
+                k: v for k, v in self._pending_counts.items() if k[1] != app_name
+            }
         try:
             with get_db() as conn:
                 conn.execute("DELETE FROM app_time WHERE app = ?", (app_name,))
@@ -375,7 +450,7 @@ class StatsTracker:
             return False
 
     def _record_batch(self, apps):
-        """Прибавляем 1 секунду ко всем открытым приложениям"""
+        """Совместимость для прямых вызовов: мгновенно записывает 1 секунду в БД."""
         today = date.today().isoformat()
         try:
             with get_db() as conn:
@@ -391,37 +466,49 @@ class StatsTracker:
 
     # ── Запросы для UI ────────────────────────────────────────
 
-    def get_today(self):
+    def get_today(self, limit=None):
+        self._flush_pending()
         today = date.today().isoformat()
+        sql = "SELECT app, category, seconds FROM app_time WHERE date = ? ORDER BY seconds DESC"
+        params = [today]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with get_db() as conn:
-            rows = conn.execute("""
-                SELECT app, category, seconds
-                FROM app_time WHERE date = ?
-                ORDER BY seconds DESC LIMIT 10
-            """, (today,)).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def get_week(self):
+    def get_week(self, limit=None):
+        self._flush_pending()
+        cutoff = (date.today() - timedelta(days=7)).isoformat()
+        sql = """
+            SELECT app, category, SUM(seconds) as seconds
+            FROM app_time
+            WHERE date >= ?
+            GROUP BY app ORDER BY seconds DESC
+        """
+        params = [cutoff]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with get_db() as conn:
-            rows = conn.execute("""
-                SELECT app, category, SUM(seconds) as seconds
-                FROM app_time
-                WHERE date >= date('now', '-7 days')
-                GROUP BY app ORDER BY seconds DESC LIMIT 10
-            """).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
-    def get_all_time(self, limit=30):
-        """Суммарное время по каждому приложению за ВСЕ дни, что есть в базе
-        (не только сегодня/неделя) — топ-N по убыванию. Каждый день у
-        приложения своя строка (see app_time UNIQUE(date, app)), поэтому
-        общий итог считается через SUM(seconds) с группировкой по app."""
+    def get_all_time(self, limit=None):
+        """Суммарное время по каждому приложению за ВСЕ дни, что есть в базе."""
+        self._flush_pending()
+        sql = """
+            SELECT app, category, SUM(seconds) as seconds
+            FROM app_time
+            GROUP BY app ORDER BY seconds DESC
+        """
+        params = []
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with get_db() as conn:
-            rows = conn.execute("""
-                SELECT app, category, SUM(seconds) as seconds
-                FROM app_time
-                GROUP BY app ORDER BY seconds DESC LIMIT ?
-            """, (limit,)).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     def get_category_totals(self):

@@ -1,7 +1,7 @@
 """
 Главное окно через pywebview — главный поток.
 """
-import json, sys, os, threading
+import hashlib, json, sys, os, threading
 from .html import HTML
 from ui.chat_html import HTML as CHAT_HTML, get_chat_html
 from .styles import CSS
@@ -34,8 +34,14 @@ _is_window_hidden = True
 _pending_heart = None
 
 
+def _avatar_hash(uri: str) -> str:
+    if not uri:
+        return ""
+    return hashlib.sha1(uri.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
 class WindowAPI:
-    def get_state(self):
+    def get_state(self, my_avatar_hash=None, partner_avatar_hash=None):
         from core.tracker import load_settings
         s = load_settings()
         current = _tracker.get_current()
@@ -69,18 +75,40 @@ class WindowAPI:
         except Exception:
             local_extra = None
 
+        since_dt = current.get("since")
+        if since_dt is None:
+            since_dt = datetime.now().astimezone()
+        elif since_dt.tzinfo is None:
+            since_dt = since_dt.astimezone()
+
+        my_avatar = s.get("avatar") or ""
+        my_av_hash = _avatar_hash(my_avatar)
+        my_unchanged = (my_avatar_hash is not None and my_avatar_hash == my_av_hash)
+
+        if partner:
+            partner = dict(partner)
+            p_avatar = partner.get("avatar") or ""
+            p_av_hash = _avatar_hash(p_avatar)
+            partner["avatar_hash"] = p_av_hash
+            if partner_avatar_hash is not None and partner_avatar_hash == p_av_hash:
+                partner["avatar"] = ""
+                partner["avatar_unchanged"] = True
+
         return {
+            "theme": s.get("theme") or "night",
             "my": {
                 "app":      current.get("app","—"),
                 "title":    current.get("title",""),
-                "since":    current.get("since", datetime.now()).isoformat(),
+                "since":    since_dt.isoformat(),
                 "category": current.get("category","other"),
                 "afk":        current.get("afk", False),
                 "status":     current.get("status", "active"),
                 "manual_afk": _tracker.is_manual_afk() if _tracker else False,
                 "name":       s.get("name") or "Я",
                 "gender":   s.get("gender") or "male",
-                "avatar":   s.get("avatar") or "",
+                "avatar":   "" if my_unchanged else my_avatar,
+                "avatar_hash": my_av_hash,
+                "avatar_unchanged": my_unchanged,
                 "extra_info": local_extra if is_test_instance() else None,
             },
             "my_history":  fmt(history, "you"),
@@ -90,6 +118,22 @@ class WindowAPI:
             "partner_status": _network.get_partner_status() if _network else None,
             "time_stats":  _tracker.get_time_stats(),
         }
+
+    def set_theme(self, theme):
+        from core.tracker import load_settings, save_settings_dict
+        t = theme if theme in ("night", "graphite", "light") else "night"
+        try:
+            s = load_settings()
+            s["theme"] = t
+            save_settings_dict(s)
+        except Exception:
+            pass
+        if _chat_window:
+            try:
+                _chat_window.evaluate_js(f"applyTheme({json.dumps(t)});")
+            except Exception:
+                pass
+        return True
 
     def get_settings(self):
         from core.tracker import load_settings
@@ -101,19 +145,18 @@ class WindowAPI:
     def save_settings(self, data):
         from core.tracker import load_settings, save_settings_dict
         try:
-            # Ключ подключения часто копируют/вставляют откуда-то (из
-            # сообщения, заметки) — если туда случайно затесался пробел
-            # или перенос строки, он ломает сверку pairing_key на приёме
-            # у партнёра (см. core/network.py). Чистим прямо при
-            # сохранении, чтобы в settings.json всегда лежал чистый ключ.
             if "pairing_key" in data and isinstance(data["pairing_key"], str):
                 data["pairing_key"] = data["pairing_key"].strip()
             current = load_settings()
+            old_key = (current.get("pairing_key") or "").strip()
+            old_host = (current.get("relay_host") or "").strip()
             current.update(data)
             save_settings_dict(current)
+            new_key = (current.get("pairing_key") or "").strip()
+            new_host = (current.get("relay_host") or "").strip()
             from core.network import _log
-            _log(f"SETTINGS: настройки успешно обновлены: name='{current.get('name')}', gender='{current.get('gender')}', key_len={len(current.get('pairing_key', ''))}")
-            if _network:
+            _log(f"SETTINGS: настройки успешно обновлены: name='{current.get('name')}', gender='{current.get('gender')}', key_len={len(new_key)}")
+            if _network and (new_key != old_key or new_host != old_host):
                 _network.reconnect("сохранение настроек")
         except Exception as e:
             print("save_settings error:", e)
@@ -220,16 +263,15 @@ class WindowAPI:
             return {"apps": [], "categories": [], "total": 0}
         if period == "week":
             apps = _stats.get_week()
+            limit = 10
         elif period == "all":
-            apps = _stats.get_all_time(limit=30)
+            apps = _stats.get_all_time()
+            limit = 30
         else:
             apps = _stats.get_today()
+            limit = 10
 
-        # Переименование/цвет/категория, выставленные вручную в окне
-        # статистики, и исключённые приложения — применяются здесь одним
-        # местом для ВСЕХ периодов (раньше "сегодня" считало категории
-        # отдельным SQL-запросом мимо этой логики, и правки не были видны
-        # на вкладке "сегодня").
+        # Применяем кастомизации и фильтрацию исключённых ДО обрезки топа
         apps = apply_customizations(apps)
 
         cats_raw = {}
@@ -239,7 +281,15 @@ class WindowAPI:
         categories = [{"category": k, "seconds": v}
                       for k, v in sorted(cats_raw.items(), key=lambda x: -x[1])]
         total = sum(a["seconds"] for a in apps)
-        return {"apps": apps, "categories": categories, "total": total}
+        return {"apps": apps[:limit], "categories": categories, "total": total}
+
+    def get_excluded_apps(self):
+        from core.stats import get_excluded_apps
+        return get_excluded_apps()
+
+    def restore_excluded_app(self, app_name):
+        from core.stats import restore_excluded_app
+        return restore_excluded_app(app_name)
 
     def delete_stat(self, app_name):
         """Полностью убирает приложение из статистики — за все даты, а не
@@ -404,8 +454,8 @@ class WindowAPI:
                                        reply_sender=reply_sender, reply_text=reply_text, sticker=sticker)
                 return True
             except Exception as e:
-                from core.logger import log_error
-                log_error(f"WindowAPI.send_message failed: {e}")
+                from core.network import _log
+                _log(f"WindowAPI.send_message failed: {e}")
                 return False
         return False
 
@@ -452,6 +502,47 @@ def _do_quit():
         _window.destroy()
 
 
+def _apply_win11_rounded_corners(title=None):
+    """Включает родные скруглённые углы и системную тень Windows 11 (DWM)."""
+    try:
+        import ctypes
+        import ctypes.wintypes
+        from core.paths import is_test_instance
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = ctypes.wintypes.HWND
+        user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
+        target_title = title or ("Together (Тест)" if is_test_instance() else "Together")
+        hwnd = user32.FindWindowW(None, target_title)
+        if not hwnd:
+            return
+        DWMWA_WINDOW_CORNER_PREFERENCE = 33
+        DWMWCP_ROUND = 2
+        pref = ctypes.c_int(DWMWCP_ROUND)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(pref),
+            ctypes.sizeof(pref),
+        )
+    except Exception:
+        pass
+
+
+def _find_main_hwnd():
+    try:
+        import ctypes
+        import ctypes.wintypes
+        from core.paths import is_test_instance
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.restype = ctypes.wintypes.HWND
+        user32.FindWindowW.argtypes = [ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPCWSTR]
+        user32.GetForegroundWindow.restype = ctypes.wintypes.HWND
+        win_title = "Together (Тест)" if is_test_instance() else "Together"
+        return user32.FindWindowW(None, win_title)
+    except Exception:
+        return None
+
+
 def open_window():
     global _is_window_hidden, _pending_heart
     _is_window_hidden = False
@@ -463,10 +554,11 @@ def open_window():
             pass
         try:
             import ctypes
-            hwnd = ctypes.windll.user32.FindWindowW(None, "Together")
+            hwnd = _find_main_hwnd()
             if hwnd:
                 ctypes.windll.user32.ShowWindow(hwnd, 9)
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
+            _apply_win11_rounded_corners()
         except Exception:
             pass
         try:
@@ -486,9 +578,13 @@ def open_window():
 def open_chat_window():
     global _chat_window
 
-    # Окно чата уже открыто — просто показываем и выходим,
-    # НЕ создаём второе (раньше тут плодились дубли-окна, и закрыть
-    # можно было только последнее созданное — старые становились "сиротами")
+    if _network and getattr(_network, "chat", None):
+        try:
+            _network.chat.mark_all_read()
+        except Exception:
+            pass
+
+    # Окно чата уже открыто — просто показываем и выходим
     if _chat_window:
         try:
             _chat_window.show()
@@ -502,8 +598,8 @@ def open_chat_window():
         title=chat_title,
         html=get_chat_html(),
         js_api=WindowAPI(),
-        width=380,
-        height=580,
+        width=390,
+        height=600,
         resizable=False,
         frameless=True,
         easy_drag=False,
@@ -514,7 +610,11 @@ def open_chat_window():
         global _chat_window
         _chat_window = None
 
+    def on_chat_shown():
+        _apply_win11_rounded_corners(chat_title)
+
     _chat_window.events.closed += on_closed
+    _chat_window.events.shown += on_chat_shown
 
 
 def run_webview_loop(tracker, network, stats=None):
@@ -550,8 +650,8 @@ def run_webview_loop(tracker, network, stats=None):
         title=win_title,
         html=HTML,
         js_api=api,
-        width=520,
-        height=600,
+        width=540,
+        height=620,
         resizable=False,
         frameless=True,
         easy_drag=False,
@@ -560,8 +660,13 @@ def run_webview_loop(tracker, network, stats=None):
     )
 
     def _on_incoming_message(data):
-        # Если открыто окно чата — сбрасываем индикатор набора партнёра и перерисовываем
+        # Если открыто окно чата — помечаем прочитанным, сбрасываем индикатор набора и перерисовываем
         if _chat_window:
+            if _network and getattr(_network, "chat", None):
+                try:
+                    _network.chat.mark_all_read()
+                except Exception:
+                    pass
             try:
                 _chat_window.evaluate_js("onPartnerTyping(false); loadChat();")
             except Exception:
@@ -622,11 +727,26 @@ def run_webview_loop(tracker, network, stats=None):
 
     network.on_typing(_on_incoming_typing)
 
+    def _on_message_delivered(msg_uid):
+        if _chat_window and msg_uid:
+            try:
+                _chat_window.evaluate_js(f"markMessageDelivered({json.dumps(msg_uid)});")
+            except Exception:
+                pass
+
+    network.on_delivery(_on_message_delivered)
+
+    def _on_main_shown():
+        _apply_win11_rounded_corners(win_title)
+
+    _window.events.shown += _on_main_shown
+
     def _flash_taskbar_if_unfocused():
         try:
             import ctypes
+            import ctypes.wintypes
             user32 = ctypes.windll.user32
-            hwnd = user32.FindWindowW(None, "Together")
+            hwnd = _find_main_hwnd()
             if not hwnd:
                 return
             if user32.GetForegroundWindow() == hwnd:
@@ -635,7 +755,7 @@ def run_webview_loop(tracker, network, stats=None):
             class FLASHWINFO(ctypes.Structure):
                 _fields_ = [
                     ("cbSize", ctypes.c_uint),
-                    ("hwnd", ctypes.c_void_p),
+                    ("hwnd", ctypes.wintypes.HWND),
                     ("dwFlags", ctypes.c_uint),
                     ("uCount", ctypes.c_uint),
                     ("dwTimeout", ctypes.c_uint),
@@ -653,6 +773,7 @@ def run_webview_loop(tracker, network, stats=None):
             pass
 
     def _on_main_closing():
+        global _is_window_hidden
         # Если это настоящий выход (трей → "Закрыть") — не мешаем,
         # даём окну закрыться по-настоящему, иначе процесс зависнет
         # навсегда (webview.start() никогда не вернёт управление)
@@ -660,7 +781,13 @@ def run_webview_loop(tracker, network, stats=None):
             return True
 
         # А это — случайное системное закрытие (превью в таскбаре,
-        # Alt+F4 и т.д.) — вот тут прячем в трей вместо закрытия
+        # Alt+F4 и т.д.) — прячем в трей вместо закрытия
+        _is_window_hidden = True
+        if _window:
+            try:
+                _window.evaluate_js("onWindowHidden();")
+            except Exception:
+                pass
         threading.Timer(0.05, lambda: _window and _window.hide()).start()
         return False
 

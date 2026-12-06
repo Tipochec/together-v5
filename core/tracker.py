@@ -43,6 +43,13 @@ kernel32.OpenProcess.restype = ctypes.wintypes.HANDLE
 kernel32.OpenProcess.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
 kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
 kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+kernel32.QueryFullProcessImageNameW.restype = ctypes.wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    ctypes.wintypes.HANDLE,
+    ctypes.wintypes.DWORD,
+    ctypes.wintypes.LPWSTR,
+    ctypes.POINTER(ctypes.wintypes.DWORD),
+]
 psapi.GetModuleFileNameExW.restype = ctypes.wintypes.DWORD
 psapi.GetModuleFileNameExW.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.HMODULE,
                                         ctypes.wintypes.LPWSTR, ctypes.wintypes.DWORD]
@@ -85,6 +92,16 @@ def _settings_bak_path():
 
 
 _settings_file_lock = threading.RLock()
+_settings_cache = None
+_settings_cache_mtime = None
+_settings_cache_path = None
+
+
+def _invalidate_settings_cache():
+    global _settings_cache, _settings_cache_mtime, _settings_cache_path
+    _settings_cache = None
+    _settings_cache_mtime = None
+    _settings_cache_path = None
 
 
 def save_settings_dict(settings: dict) -> bool:
@@ -92,6 +109,7 @@ def save_settings_dict(settings: dict) -> bool:
     Атомарно сохраняет настройки в settings.json с созданием резервной копии .bak.
     Предотвращает повреждение или обнуление файла при сбоях, гонках потоков или перезапусках.
     """
+    global _settings_cache, _settings_cache_mtime, _settings_cache_path
     if not isinstance(settings, dict):
         return False
 
@@ -134,8 +152,16 @@ def save_settings_dict(settings: dict) -> bool:
             if not replaced:
                 os.replace(tmp_file, target)
 
+            try:
+                _settings_cache = dict(settings)
+                _settings_cache_mtime = os.path.getmtime(target)
+                _settings_cache_path = target
+            except OSError:
+                _invalidate_settings_cache()
+
             return True
         except Exception as e:
+            _invalidate_settings_cache()
             try:
                 log_path = data_path("network_debug.log")
                 with open(log_path, "a", encoding="utf-8") as lf:
@@ -152,17 +178,29 @@ def save_settings_dict(settings: dict) -> bool:
 
 def load_settings() -> dict:
     """
-    Безопасно загружает настройки.
+    Безопасно загружает настройки с кэшированием по mtime файла.
     Если основной файл повреждён или временно заблокирован,
     восстанавливает настройки из settings.json.bak.
     Никогда не сбрасывает настройки при временных ошибках чтения.
     """
+    global _settings_cache, _settings_cache_mtime, _settings_cache_path
     target = _settings_path()
     bak_file = _settings_bak_path()
     settings = {}
     loaded = False
 
     with _settings_file_lock:
+        if (
+            _settings_cache is not None
+            and _settings_cache_path == target
+            and os.path.exists(target)
+        ):
+            try:
+                if os.path.getmtime(target) == _settings_cache_mtime:
+                    return dict(_settings_cache)
+            except OSError:
+                pass
+
         # 1. Попытка прочитать основной файл (с 3 короткими попытками при коллизии доступа)
         if os.path.exists(target) and os.path.getsize(target) > 0:
             for _ in range(3):
@@ -198,14 +236,23 @@ def load_settings() -> dict:
         if not loaded and not os.path.exists(target) and not os.path.exists(bak_file):
             settings["device_id"] = "dev_" + uuid.uuid4().hex[:12]
             save_settings_dict(settings)
-            return settings
+            return dict(settings)
 
         # 4. Если настройки прочитались, но почему-то не было device_id
         if loaded and not settings.get("device_id"):
             settings["device_id"] = "dev_" + uuid.uuid4().hex[:12]
             save_settings_dict(settings)
+            return dict(settings)
 
-        return settings
+        if loaded:
+            try:
+                _settings_cache = dict(settings)
+                _settings_cache_mtime = os.path.getmtime(target)
+                _settings_cache_path = target
+            except OSError:
+                _invalidate_settings_cache()
+
+        return dict(settings)
 
 
 def is_same_window(app1, title1, app2, title2):
@@ -234,9 +281,10 @@ def is_same_window(app1, title1, app2, title2):
 
 class ActivityTracker:
     def __init__(self):
+        now = datetime.now().astimezone()
         self.current = {
             "app": "—", "title": "", "category": "idle",
-            "since": datetime.now(),
+            "since": now,
             "status": "active",   # active | afk
         }
         self.history  = deque(maxlen=100)
@@ -247,7 +295,7 @@ class ActivityTracker:
         # Счётчики времени за сессию
         self._time_active   = 0
         self._time_afk      = 0
-        self._session_start = datetime.now()
+        self._session_start = now
         self._session_db_id = None   # id строки в sessions — для UPDATE вместо повторного INSERT
         self._last_checkpoint = time.time()
 
@@ -255,6 +303,7 @@ class ActivityTracker:
         self._manual_afk = False
         self._manual_afk_time = 0
         self._grace_period = 30   # 30 секунд защитный интервал при нажатии
+        self._manual_afk_synced = None
 
     def toggle_manual_afk(self):
         with self._lock:
@@ -263,6 +312,7 @@ class ActivityTracker:
             new_status = "afk" if self._manual_afk else "active"
             self.current["status"] = new_status
             self.current["afk"] = (new_status == "afk")
+            self._manual_afk_synced = new_status
             current_copy = dict(self.current)
         for cb in self._on_change_callbacks:
             try: cb(current_copy)
@@ -313,12 +363,17 @@ class ActivityTracker:
                     title = ""
 
                 # Проверяем реальную смену окна (с учётом нечёткого сравнения и фильтрации мусора)
+                with self._lock:
+                    if self._manual_afk_synced is not None:
+                        prev_status = self._manual_afk_synced
+                        self._manual_afk_synced = None
+
                 same_win = is_same_window(app, title, prev_app, prev_title)
                 status_changed = (status != prev_status)
                 window_changed = not same_win
 
                 if window_changed:
-                    now = datetime.now()
+                    now = datetime.now().astimezone()
                     category = CATEGORIES.get(app)
                     if not category or category == "other":
                         from core.classifier import classify_executable
@@ -334,7 +389,7 @@ class ActivityTracker:
                                     self.history.appendleft({
                                          "app":       prev_app,
                                          "title":     prev_title,
-                                         "category":  CATEGORIES.get(prev_app, "other"),
+                                         "category":  self.current.get("category", CATEGORIES.get(prev_app, "other")),
                                          "timestamp": self.current["since"],
                                      })
                         self.current = {
@@ -423,6 +478,7 @@ class ActivityTracker:
             import sqlite3
             db_path = data_path("stats.db")
             conn = sqlite3.connect(db_path, timeout=10)
+            conn.execute("PRAGMA journal_mode=WAL;")
 
             # Проверяем, нет ли уже таблицы sessions с ДРУГОЙ (несовместимой)
             # структуре — например, оставшейся от более раннего варианта
@@ -484,6 +540,7 @@ class ActivityTracker:
             import sqlite3
             db_path = data_path("stats.db")
             conn = sqlite3.connect(db_path, timeout=10)
+            conn.execute("PRAGMA journal_mode=WAL;")
             rows = conn.execute("""
                 SELECT started_at, ended_at, active_seconds, watching_seconds, afk_seconds
                 FROM sessions
@@ -542,7 +599,7 @@ class ActivityTracker:
         try:
             hwnd = user32.GetForegroundWindow()
             if not hwnd:
-                return "explorer.exe", "Рабочий стол", ""
+                return "explorer.exe", "Рабочий стол", "", ""
 
             length = user32.GetWindowTextLengthW(hwnd)
             title  = ""
@@ -562,18 +619,38 @@ class ActivityTracker:
             return "explorer.exe", "Рабочий стол", "", ""
 
     def _get_process_info(self, pid):
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_VM_READ = 0x0010
+        handle = None
         try:
-            handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.wintypes.DWORD(1024)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    full = buf.value or ""
+                    if full:
+                        return os.path.basename(full), full
+                kernel32.CloseHandle(handle)
+                handle = None
+
+            handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
             if not handle:
                 return "unknown.exe", ""
-            buf  = ctypes.create_unicode_buffer(260)
-            size = ctypes.wintypes.DWORD(260)
-            ctypes.windll.psapi.GetModuleFileNameExW(handle, None, buf, size)
-            kernel32.CloseHandle(handle)
+            buf  = ctypes.create_unicode_buffer(1024)
+            size = ctypes.wintypes.DWORD(1024)
+            psapi.GetModuleFileNameExW(handle, None, buf, size)
             full = buf.value or ""
             return os.path.basename(full) if full else "unknown.exe", full
         except Exception:
             return "unknown.exe", ""
+        finally:
+            if handle:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
 
     def _clean_title(self, title, app_name):
         if not title:

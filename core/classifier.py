@@ -60,7 +60,7 @@ COMPANY_RULES = {
 DESCRIPTION_KEYWORDS = {
     "gaming": ("game", "игры", "launcher", "steam", "unreal engine", "unity player"),
     "chat": ("messenger", "chat", "мессенджер", "чат", "call", "communication"),
-    "music": ("music", "player", "плеер", "audio", "музыка", "sound"),
+    "music": ("music", "music player", "audio player", "музыка", "sound"),
     "video": ("video", "видео", "stream", "obs", "cinema", "player"),
     "work": ("ide", "editor", "compiler", "office", "документ", "spreadsheet", "cad"),
     "torrent": ("torrent", "торрент", "bittorrent"),

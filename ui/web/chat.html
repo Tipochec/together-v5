@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+__STYLES__
+</style>
+</head>
+<body>
+
+<div class="titlebar pywebview-drag-region">
+  <div class="title-left">
+    <div class="title-icon-badge">💬</div>
+    <div class="title-name">Чат</div>
+  </div>
+  <div class="title-actions">
+    __TEST_BTN__
+    <button class="title-btn btn-clear" onclick="clearChat()" title="Очистить историю (только у себя)">🗑</button>
+    <button class="title-btn btn-close" onclick="pywebview.api.close_chat()" title="Закрыть">✕</button>
+  </div>
+</div>
+
+<div id="chat-list" class="messages">
+  <div id="messages-body"></div>
+  <div id="typing-bubble" class="typing-bubble" style="display:none">
+    <div class="typing-dots">
+      <span></span>
+      <span></span>
+      <span></span>
+    </div>
+  </div>
+</div>
+
+<button id="scroll-bottom-btn" class="scroll-bottom-btn" onclick="scrollToBottomClicked()" title="К последним сообщениям">
+  ↓
+  <span id="scroll-bottom-badge" class="scroll-bottom-badge" style="display:none">0</span>
+</button>
+
+<div id="emoji-picker" class="emoji-picker" style="display:none">
+  <div class="picker-section-title">Стикеры</div>
+  <div class="stickers-grid" id="stickers-grid"></div>
+  <div class="picker-divider"></div>
+  <div class="picker-section-title">Часто используемые</div>
+  <div class="emoji-grid" id="recent-emoji-grid"></div>
+  <div class="picker-divider"></div>
+  <div class="picker-section-title">Все смайлики</div>
+  <div class="emoji-grid" id="emoji-grid"></div>
+  <div class="picker-divider"></div>
+  <div class="picker-section-title">Каомодзи</div>
+  <div class="kaomoji-grid" id="kaomoji-grid"></div>
+</div>
+
+<div id="reply-preview" class="reply-preview" style="display:none">
+  <div class="reply-preview-body">
+    <div class="reply-preview-sender" id="reply-preview-sender"></div>
+    <div class="reply-preview-text" id="reply-preview-text"></div>
+  </div>
+  <button class="reply-preview-cancel" onclick="cancelReply()" title="Отменить ответ">✕</button>
+</div>
+
+<div class="input-dock">
+  <div class="input-wrapper">
+    <textarea
+      id="message"
+      rows="1"
+      maxlength="500"
+      placeholder="Сообщение..."></textarea>
+    <div id="char-counter" class="char-counter" style="display:none">0/500</div>
+  </div>
+
+  <button
+    class="dock-btn emoji-btn"
+    id="emoji-toggle-btn"
+    onclick="toggleEmojiPicker()"
+    title="Смайлики и стикеры">
+    🙂
+  </button>
+
+  <button
+    class="dock-btn send-btn"
+    onclick="sendMessage()"
+    title="Отправить">
+    ➤
+  </button>
+</div>
+
+<div id="confirm-overlay" class="confirm-overlay" style="display:none" onclick="if(event.target===this)hideConfirm()">
+  <div class="confirm-box">
+    <div class="confirm-text">Очистить историю чата у себя?<br>У партнёра переписка не тронется.</div>
+    <div class="confirm-btns">
+      <button class="confirm-btn confirm-cancel" onclick="hideConfirm()">Отмена</button>
+      <button class="confirm-btn confirm-ok" onclick="confirmClearChat()">Очистить</button>
+    </div>
+  </div>
+</div>
+<div id="heart-burst" class="heart-burst"></div>
+
+<script>
+const IS_TEST_INSTANCE = __IS_TEST__;
+__SCRIPT__
+</script>
+</body>
+</html>

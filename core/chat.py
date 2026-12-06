@@ -1,3 +1,4 @@
+import contextlib
 import sqlite3
 import threading
 import os
@@ -14,11 +15,21 @@ class ChatManager:
         self._lock = threading.Lock()
         self._init_db()
 
+    @contextlib.contextmanager
     def _connect(self):
-        return sqlite3.connect(DB_PATH, timeout=10)
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _init_db(self):
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,15 +61,16 @@ class ChatManager:
                 ("reply_sender", "TEXT"),
                 ("reply_text", "TEXT"),
                 ("sticker", "TEXT"),
+                ("delivered", "INTEGER NOT NULL DEFAULT 1"),
             ]:
                 col_name, col_type = col_def
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE messages ADD COLUMN {col_name} {col_type}")
-            conn.commit()
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_msg_uid ON messages(msg_uid)")
 
     def add_message(self, sender, text, incoming, msg_uid=None,
                      reply_to_uid=None, reply_sender=None, reply_text=None,
-                     sticker=None):
+                     sticker=None, delivered=1):
         msg_uid = msg_uid or uuid.uuid4().hex
         with self._lock:
             with self._connect() as conn:
@@ -70,8 +82,8 @@ class ChatManager:
                 conn.execute("""
                     INSERT INTO messages
                     (sender, text, created_at, incoming, msg_uid,
-                     reply_to_uid, reply_sender, reply_text, sticker)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     reply_to_uid, reply_sender, reply_text, sticker, delivered)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     sender,
                     text,
@@ -82,15 +94,15 @@ class ChatManager:
                     reply_sender,
                     reply_text,
                     sticker,
+                    int(bool(delivered)),
                 ))
-                conn.commit()
         return msg_uid
 
     def get_messages(self, limit=100):
         with self._connect() as conn:
             rows = conn.execute("""
                 SELECT sender, text, created_at, incoming, msg_uid,
-                       reply_to_uid, reply_sender, reply_text, sticker
+                       reply_to_uid, reply_sender, reply_text, sticker, delivered
                 FROM messages
                 ORDER BY id DESC
                 LIMIT ?
@@ -109,14 +121,46 @@ class ChatManager:
                 "reply_sender": r[6],
                 "reply_text": r[7],
                 "sticker": r[8],
+                "delivered": bool(r[9]) if r[9] is not None else True,
+            }
+            for r in rows
+        ]
+
+    def mark_delivered(self, msg_uid):
+        if not msg_uid:
+            return False
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("UPDATE messages SET delivered = 1 WHERE msg_uid = ?", (msg_uid,))
+        return True
+
+    def get_undelivered_outgoing(self):
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT sender, text, created_at, msg_uid,
+                       reply_to_uid, reply_sender, reply_text, sticker
+                FROM messages
+                WHERE incoming = 0 AND delivered = 0 AND msg_uid IS NOT NULL
+                ORDER BY id ASC
+            """).fetchall()
+        return [
+            {
+                "sender": r[0],
+                "text": r[1],
+                "time": r[2],
+                "msg_uid": r[3],
+                "reply_to_uid": r[4],
+                "reply_sender": r[5],
+                "reply_text": r[6],
+                "sticker": r[7],
             }
             for r in rows
         ]
 
     def mark_all_read(self):
-        with self._connect() as conn:
-            conn.execute("UPDATE messages SET is_read = 1")
-            conn.commit()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("UPDATE messages SET is_read = 1 WHERE is_read = 0")
 
     def clear_all(self):
         """Удаляет ВСЮ локальную историю чата. У партнёра его копия не трогается —
