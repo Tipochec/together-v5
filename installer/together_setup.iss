@@ -22,7 +22,7 @@
 ; ============================================================================
 
 #define MyAppName "Together"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.3.1"
 #define MyAppExeName "Together.exe"
 #define MyFirewallRuleName "Together (app)"
 #define MyFirewallPort "39721"

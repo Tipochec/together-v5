@@ -40,6 +40,20 @@ def _avatar_hash(uri: str) -> str:
     return hashlib.sha1(uri.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
+def _eval_js_async(win, script: str):
+    """Выполняет evaluate_js в отдельном daemon-потоке, не блокируя WinForms UI-поток."""
+    if not win or not script:
+        return
+
+    def _worker():
+        try:
+            win.evaluate_js(script)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 class WindowAPI:
     def get_state(self, my_avatar_hash=None, partner_avatar_hash=None):
         from core.tracker import load_settings
@@ -393,20 +407,14 @@ class WindowAPI:
         global _is_window_hidden
         _is_window_hidden = True
         if _window:
-            try:
-                _window.evaluate_js("onWindowHidden();")
-            except Exception:
-                pass
+            _eval_js_async(_window, "onWindowHidden();")
             _window.hide()
 
     def minimize_window(self):
         global _is_window_hidden
         _is_window_hidden = True
         if _window:
-            try:
-                _window.evaluate_js("onWindowHidden();")
-            except Exception:
-                pass
+            _eval_js_async(_window, "onWindowHidden();")
             _window.minimize()
 
     def send_heart(self):
@@ -561,10 +569,7 @@ def open_window():
             _apply_win11_rounded_corners()
         except Exception:
             pass
-        try:
-            _window.evaluate_js("onWindowRestored();")
-        except Exception:
-            pass
+        _eval_js_async(_window, "onWindowRestored();")
         if _pending_heart:
             sender = _pending_heart
             _pending_heart = None
@@ -780,15 +785,21 @@ def run_webview_loop(tracker, network, stats=None):
         if _quitting:
             return True
 
-        # А это — случайное системное закрытие (превью в таскбаре,
-        # Alt+F4 и т.д.) — прячем в трей вместо закрытия
+        # А это — случайное системное закрытие (Win+Tab ✕, превью в таскбаре,
+        # Alt+F4 и т.д.) — прячем в трей вместо закрытия.
+        # Не вызываем evaluate_js() синхронно внутри FormClosing (UI-поток WinForms),
+        # иначе возникает взаимная блокировка (deadlock) с WebView2.
         _is_window_hidden = True
-        if _window:
-            try:
-                _window.evaluate_js("onWindowHidden();")
-            except Exception:
-                pass
-        threading.Timer(0.05, lambda: _window and _window.hide()).start()
+
+        def _hide_later():
+            if _window and _is_window_hidden and not _quitting:
+                try:
+                    _window.hide()
+                except Exception:
+                    pass
+                _eval_js_async(_window, "onWindowHidden();")
+
+        threading.Timer(0.05, _hide_later).start()
         return False
 
     _window.events.closing += _on_main_closing

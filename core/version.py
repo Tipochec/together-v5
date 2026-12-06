@@ -3,5 +3,5 @@
 Используется системой автообновления для сверки с GitHub Releases.
 """
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "Tipochec/together-v5"
