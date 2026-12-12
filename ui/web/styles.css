@@ -283,6 +283,9 @@ body {
 .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .dot-online { background: #1d9e75; box-shadow: 0 0 6px #1d9e75; }
 .dot-waiting { background: #b87c1a; box-shadow: 0 0 6px #b87c1a; }
+.dot-error { background: #ef4444; box-shadow: 0 0 7px #ef4444; animation: errPulse 1.6s ease-in-out infinite; }
+@keyframes errPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+.timeline-stale { opacity: 0.58; filter: grayscale(25%); transition: opacity 0.3s ease; }
 .status-text { font-size: 12px; color: var(--text-muted); }
 
 /* Карточки */

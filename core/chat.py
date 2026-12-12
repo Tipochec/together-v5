@@ -122,6 +122,7 @@ class ChatManager:
                 "reply_text": r[7],
                 "sticker": r[8],
                 "delivered": bool(r[9]) if r[9] is not None else True,
+                "delivery_state": int(r[9]) if r[9] is not None else 1,
             }
             for r in rows
         ]
@@ -131,8 +132,45 @@ class ChatManager:
             return False
         with self._lock:
             with self._connect() as conn:
-                conn.execute("UPDATE messages SET delivered = 1 WHERE msg_uid = ?", (msg_uid,))
+                conn.execute("UPDATE messages SET delivered = MAX(COALESCE(delivered, 0), 1) WHERE msg_uid = ?", (msg_uid,))
         return True
+
+    def mark_read_outgoing(self, up_to_uid=None):
+        """Помечает исходящие сообщения прочитанными (delivered = 2) до up_to_uid включительно."""
+        updated_uids = []
+        with self._lock:
+            with self._connect() as conn:
+                target_id = None
+                if up_to_uid:
+                    row = conn.execute("SELECT id FROM messages WHERE msg_uid = ?", (up_to_uid,)).fetchone()
+                    if row:
+                        target_id = row[0]
+                if target_id is not None:
+                    rows = conn.execute(
+                        "SELECT msg_uid FROM messages WHERE incoming = 0 AND COALESCE(delivered, 0) < 2 AND id <= ? AND msg_uid IS NOT NULL",
+                        (target_id,),
+                    ).fetchall()
+                    updated_uids = [r[0] for r in rows if r[0]]
+                    if updated_uids:
+                        conn.execute(
+                            "UPDATE messages SET delivered = 2 WHERE incoming = 0 AND COALESCE(delivered, 0) < 2 AND id <= ?",
+                            (target_id,),
+                        )
+                else:
+                    rows = conn.execute(
+                        "SELECT msg_uid FROM messages WHERE incoming = 0 AND COALESCE(delivered, 0) < 2 AND msg_uid IS NOT NULL"
+                    ).fetchall()
+                    updated_uids = [r[0] for r in rows if r[0]]
+                    if updated_uids:
+                        conn.execute("UPDATE messages SET delivered = 2 WHERE incoming = 0 AND COALESCE(delivered, 0) < 2")
+        return updated_uids
+
+    def get_last_incoming_uid(self):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT msg_uid FROM messages WHERE incoming = 1 AND msg_uid IS NOT NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return row[0] if row else None
 
     def get_undelivered_outgoing(self):
         with self._connect() as conn:
@@ -178,7 +216,7 @@ class ChatManager:
 def is_eligible_recent_emoji(e):
     if not e or not isinstance(e, str):
         return False
-    if e == "cat":
+    if e in ("cat", "heart", "homyak", "tyanka", "krytoi", "dayn", "shluha"):
         return False
     # Исключаем каомодзи и длинные текстовые смайлики
     for ch in "()[]{}^\\/|_~*ノツД∀▔‿˘з⌣":

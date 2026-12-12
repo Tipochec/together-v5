@@ -1,7 +1,7 @@
 """
 Сетевой модуль - связь между двумя ПК через сокеты
 """
-import json, threading, time, socket, os, sys, uuid
+import json, threading, time, socket, os, sys, uuid, hashlib
 from .chat import ChatManager
 from core.paths import data_path
 from core.version import APP_VERSION
@@ -166,7 +166,8 @@ class NetworkManager:
         self._on_typing = []
         self._on_delivery = []
         self._running = False
-        self._connected = False   # для колбэка on_status_change (эдж-детект)
+        self._connected = False   # партнёр на связи (подтверждённый статус)
+        self._server_connected = False  # текущее соединение с relay-сервером зарегистрировано
         self._partner_supports_e2e = False
         self._last_seen = 0       # timestamp последнего ЛЮБОГО пакета от партнёра
         self._client_socket = None
@@ -186,7 +187,11 @@ class NetworkManager:
         self._last_idle_reconnect = time.time()  # время последнего watchdog-переподключения
         self._idle_reconnect_count = 0    # счётчик попыток watchdog-переподключения
         self._last_ping_sent = 0.0        # время последнего keepalive ping серверу
+        self._last_sent_avatar_hash = None
+        self._last_avatar_sent_at = 0.0
+        self._activity_send_count = 0
         self._outgoing_queue = []         # Очередь сообщений для гарантированной доставки
+        self._awaiting_ack = {}           # msg_uid -> timestamp последней отправки на сервер
         self._outgoing_lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._wake_send = threading.Event()
@@ -270,6 +275,9 @@ class NetworkManager:
         # Короткие обрывы связи (короче RECONNECT_GRACE) сюда не долетают.
         return self._connected
 
+    def is_server_connected(self):
+        return bool(self._server_connected and self._client_socket is not None)
+
     def start(self):
         self._running = True
         threading.Thread(target=self._run_client, daemon=True).start()
@@ -291,6 +299,7 @@ class NetworkManager:
                 if not self._connected:
                     self._connected = True
                     self._session_start = time.time()
+                    self._last_avatar_sent_at = 0.0  # отдадим полную аватарку вернувшемуся партнёру
                     _log("STATUS: партнёр в сети")
                     for cb in self._on_status_change:
                         try:
@@ -341,12 +350,13 @@ class NetworkManager:
                             pass
 
             # Сторожевой таймер (Watchdog):
-            # Если партнёр оффлайн, но сокет к relay-серверу открыт:
-            # раз в 30 сек шлём серверу лёгкий ping, и переоткрываем сокет
-            # ТОЛЬКО если сам сервер не отвечает дольше 50 секунд.
-            if not self._connected and self._client_socket is not None:
+            # Работает ВСЕГДА, когда открыт сокет (независимо от того, онлайн партнёр
+            # или нет): если от сервера >15 сек не было ни одного пакета — шлём ping,
+            # а если сервер молчит >35 сек — принудительно переподключаем сокет.
+            if self._client_socket is not None:
                 now_ts = time.time()
-                if now_ts - self._last_ping_sent >= 30:
+                last_srv = self._last_server_packet or self._client_connected_at
+                if (now_ts - last_srv) >= 15 and (now_ts - self._last_ping_sent) >= 15:
                     self._last_ping_sent = now_ts
                     s = load_settings()
                     sock = self._client_socket
@@ -356,8 +366,7 @@ class NetworkManager:
                             "pairing_key": (s.get("pairing_key") or "").strip(),
                             "device_id": s.get("device_id") or "",
                         })
-                last_srv = self._last_server_packet or self._client_connected_at
-                if (now_ts - last_srv) >= 50 and (now_ts - self._last_idle_reconnect) >= 15:
+                if (now_ts - last_srv) >= 35 and (now_ts - self._last_idle_reconnect) >= 15:
                     self._last_idle_reconnect = now_ts
                     self._idle_reconnect_count += 1
                     _log(f"WATCHDOG: сервер не отвечает {int(now_ts - last_srv)} сек — переподключаюсь (попытка #{self._idle_reconnect_count})")
@@ -459,10 +468,12 @@ class NetworkManager:
         with self._send_lock:
             sock = self._client_socket
             if sock is None:
+                self._server_connected = False
                 return
             if sock_hint is not None and sock is not sock_hint:
                 return
             self._client_socket = None
+            self._server_connected = False
         try:
             sock.close()
         except Exception:
@@ -490,8 +501,15 @@ class NetworkManager:
                 _enable_keepalive(sock)
                 sock.settimeout(10.0)
                 self._client_socket = sock
+                self._server_connected = False
                 self._client_connected_at = time.time()
                 self._last_server_packet = time.time()
+                self._last_ping_sent = time.time()
+                self._last_sent_avatar_hash = None
+                self._last_avatar_sent_at = 0.0
+                self._activity_send_count = 0
+                with self._outgoing_lock:
+                    self._awaiting_ack.clear()
                 if self._connect_failures:
                     _log(f"RELAY: снова подключились к серверу {current_host}:{RELAY_PORT} "
                          f"(после {self._connect_failures} неудачных попыток)")
@@ -660,13 +678,29 @@ class NetworkManager:
 
         pairing_key = (s.get("pairing_key") or "").strip()
         title_val = current.get("title", "")
+        avatar_val = s.get("avatar") or ""
+        avatar_hash = hashlib.sha1(avatar_val.encode("utf-8", errors="ignore")).hexdigest()[:16] if avatar_val else ""
+        self._activity_send_count += 1
+        now_ts = time.time()
+        avatar_unchanged = (
+            self._partner_supports_e2e
+            and self._activity_send_count > 2
+            and avatar_hash
+            and avatar_hash == self._last_sent_avatar_hash
+            and (now_ts - self._last_avatar_sent_at) < 60.0
+        )
+        if not avatar_unchanged and avatar_val:
+            self._last_sent_avatar_hash = avatar_hash
+            self._last_avatar_sent_at = now_ts
+
         payload = {
             "type": "activity",
             "pairing_key": pairing_key,
             "device_id": s.get("device_id") or "",
             "name": s.get("name") or "Партнёр",
             "gender": s.get("gender") or "male",
-            "avatar": s.get("avatar") or "",
+            "avatar": "" if avatar_unchanged else avatar_val,
+            "avatar_unchanged": bool(avatar_unchanged),
             "app": current.get("app", "—"),
             "title": title_val,
             "category": current.get("category", "other"),
@@ -727,16 +761,22 @@ class NetworkManager:
         return wire
 
     def _flush_outgoing_queue(self):
-        """Высылает все ожидающие сообщения из очереди в текущий рабочий сокет."""
+        """Высылает ожидающие сообщения в сокет; подтверждение происходит только по msg_ack / delivery_ack."""
         with self._flush_lock:
             sock = self._client_socket
             if sock is None:
                 return
 
+            now_ts = time.time()
             with self._outgoing_lock:
                 if not self._outgoing_queue:
                     return
-                to_send = list(self._outgoing_queue)
+                to_send = [
+                    p for p in self._outgoing_queue
+                    if (now_ts - self._awaiting_ack.get(p.get("msg_uid"), 0)) >= 8.0
+                ]
+            if not to_send:
+                return
 
             s = load_settings()
             pairing_key = (s.get("pairing_key") or "").strip()
@@ -744,7 +784,6 @@ class NetworkManager:
             if not pairing_key:
                 return
 
-            sent_uids = []
             for packet in to_send:
                 cur_sock = self._client_socket
                 if cur_sock is None or cur_sock != sock:
@@ -753,25 +792,61 @@ class NetworkManager:
                 success = self._send_raw(cur_sock, wire_pkt)
                 if success:
                     uid = packet.get("msg_uid")
-                    sent_uids.append(uid)
-                    self._msgs_sent += 1
-                    try:
-                        self.chat.mark_delivered(uid)
-                    except Exception:
-                        pass
-                    for cb in list(self._on_delivery):
-                        try:
-                            cb(uid)
-                        except Exception:
-                            pass
-                    _log(f"MSG: сообщение успешно передано серверу (uid={str(uid or '')[:8]}...)")
+                    if uid:
+                        with self._outgoing_lock:
+                            self._awaiting_ack[uid] = time.time()
+                    _log(f"MSG: отправлено в сокет, жду ACK (uid={str(uid or '')[:8]}...)")
                 else:
                     # Ошибка отправки — сокет закрылся, оставшиеся сообщ. уйдут после переподключения
                     break
 
-            if sent_uids:
-                with self._outgoing_lock:
-                    self._outgoing_queue = [p for p in self._outgoing_queue if p.get("msg_uid") not in sent_uids]
+    def _handle_delivery_ack(self, msg_uid):
+        if not msg_uid:
+            return
+        with self._outgoing_lock:
+            before = len(self._outgoing_queue)
+            self._outgoing_queue = [p for p in self._outgoing_queue if p.get("msg_uid") != msg_uid]
+            self._awaiting_ack.pop(msg_uid, None)
+            removed = len(self._outgoing_queue) < before
+        if removed:
+            self._msgs_sent += 1
+            _log(f"MSG: сервер/партнёр подтвердил доставку (uid={str(msg_uid)[:8]}...)")
+        try:
+            self.chat.mark_delivered(msg_uid)
+        except Exception:
+            pass
+        for cb in list(self._on_delivery):
+            try:
+                cb(msg_uid, 1)
+            except TypeError:
+                try:
+                    cb(msg_uid)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+    def send_read_receipt(self, up_to_uid=None):
+        """Сообщает партнёру (через relay), что его сообщения прочитаны до up_to_uid."""
+        try:
+            sock = self._client_socket
+            if sock is None:
+                return False
+            uid = up_to_uid or self.chat.get_last_incoming_uid()
+            if not uid:
+                return False
+            s = load_settings()
+            pairing_key = (s.get("pairing_key") or "").strip()
+            if not pairing_key:
+                return False
+            return self._send_raw(sock, {
+                "type": "read_receipt",
+                "pairing_key": pairing_key,
+                "device_id": s.get("device_id") or "",
+                "up_to_uid": uid,
+            })
+        except Exception:
+            return False
 
     def send_message(self, text, reply_to_uid=None, reply_sender=None, reply_text=None, sticker=None):
         text = (text or "").strip()
@@ -821,7 +896,13 @@ class NetworkManager:
         now = time.time()
         if now - getattr(self, "_last_heart_sent_at", 0) < 1.2:
             _log("HEART: отправка пропущена — действует кулдаун")
-            return False
+            return {"ok": False, "reason": "cooldown"}
+        if not self.is_server_connected():
+            _log("HEART: не удалось отправить сердечко — нет связи с сервером")
+            return {"ok": False, "reason": "no_server"}
+        if not self._connected:
+            _log("HEART: не удалось отправить сердечко — партнёр не в сети")
+            return {"ok": False, "reason": "partner_offline"}
         self._last_heart_sent_at = now
         try:
             settings = load_settings()
@@ -833,17 +914,14 @@ class NetworkManager:
                 "time": datetime.now().isoformat(),
             }
             sock = self._client_socket
-            if sock:
-                threading.Thread(
-                    target=self._send_raw, args=(sock, packet), daemon=True
-                ).start()
+            if sock and self._send_raw(sock, packet):
                 _log(f"HEART: сигнал сердечка отправлен от {packet['sender']} партнёру")
-                return True
-            _log("HEART: не удалось отправить сердечко — нет активного подключения к серверу")
-            return False
+                return {"ok": True}
+            _log("HEART: ошибка записи сердечка в сокет")
+            return {"ok": False, "reason": "send_failed"}
         except Exception as e:
             _log(f"HEART: ошибка отправки: {e}")
-            return False
+            return {"ok": False, "reason": "send_failed"}
 
     def _process(self, raw):
         try:
@@ -863,11 +941,15 @@ class NetworkManager:
             self._last_server_packet = time.time()
 
             # Служебные ответы от самого relay-сервера (не от партнёра)
-            if packet_type in ("registered", "pong", "error"):
+            if packet_type in ("registered", "pong", "error", "msg_ack"):
                 if packet_type == "error":
                     _log(f"RELAY ОШИБКА СЕРВЕРА: [{data.get('code')}] {data.get('message')}")
                 elif packet_type == "registered":
+                    self._server_connected = True
                     _log(f"RELAY: успешно зарегистрированы в комнате '{data.get('pairing_key')}'")
+                    self._trigger_flush_outgoing()
+                elif packet_type == "msg_ack":
+                    self._handle_delivery_ack(data.get("msg_uid"))
                 return
 
             expected_key = (load_settings().get("pairing_key") or "").strip()
@@ -885,6 +967,12 @@ class NetworkManager:
 
             elif packet_type == "message":
                 self._process_message(data)
+
+            elif packet_type == "delivery_ack":
+                self._handle_delivery_ack(data.get("msg_uid"))
+
+            elif packet_type == "read_receipt":
+                self._process_read_receipt(data)
 
             elif packet_type == "heart":
                 self._process_heart(data)
@@ -911,6 +999,7 @@ class NetworkManager:
 
     def _process_activity(self, data):
         self._partner_supports_e2e = bool(data.get("supports_e2e", False))
+        is_cached_offline = bool(data.get("cached_offline", False))
         if data.get("enc_v") == 1 and data.get("enc_payload"):
             pairing_key = (load_settings().get("pairing_key") or "").strip()
             from core.crypto import decrypt_json
@@ -924,9 +1013,17 @@ class NetworkManager:
             data["history"] = dec.get("history", [])
 
         with self._lock:
+            if data.get("avatar_unchanged") and not data.get("avatar") and self.partner_data and self.partner_data.get("avatar"):
+                data = dict(data)
+                data["avatar"] = self.partner_data.get("avatar")
             self.partner_data = data
-        self._last_seen = time.time()
+
         self._last_server_packet = time.time()
+        if is_cached_offline:
+            _log(f"RECV: загружена последняя сохранённая активность партнёра ({data.get('app') or '—'}) [офлайн-кэш]")
+            return
+
+        self._last_seen = time.time()
 
         partner_name = data.get("name") or "Партнёр"
         app = data.get("app") or "—"
@@ -941,6 +1038,28 @@ class NetworkManager:
                 cb(data)
             except Exception:
                 pass
+
+    def _process_read_receipt(self, data):
+        s = load_settings()
+        my_dev = (s.get("device_id") or "").strip()
+        sender_dev = (data.get("device_id") or "").strip()
+        if my_dev and sender_dev and my_dev == sender_dev:
+            return
+        up_to_uid = data.get("up_to_uid")
+        try:
+            updated_uids = self.chat.mark_read_outgoing(up_to_uid)
+        except Exception:
+            updated_uids = []
+        if updated_uids:
+            _log(f"MSG: партнёр прочитал {len(updated_uids)} сообщ.")
+            for uid in updated_uids:
+                for cb in list(self._on_delivery):
+                    try:
+                        cb(uid, 2)
+                    except TypeError:
+                        pass
+                    except Exception:
+                        pass
 
 
     def _process_message(self, data):
@@ -980,6 +1099,17 @@ class NetworkManager:
             reply_text=(data.get("reply_text") or "")[:300] or None,
             sticker=sticker,
         )
+        msg_uid = data.get("msg_uid")
+        if msg_uid and self._client_socket is not None:
+            try:
+                self._send_raw(self._client_socket, {
+                    "type": "delivery_ack",
+                    "pairing_key": (s.get("pairing_key") or "").strip(),
+                    "device_id": my_dev,
+                    "msg_uid": msg_uid,
+                })
+            except Exception:
+                pass
         if added is None:
             _log(f"MSG: дубликат сообщения (uid={data.get('msg_uid', '')[:8]}...) пропущен")
             return

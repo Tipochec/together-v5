@@ -191,9 +191,9 @@ function _resolveAvatar(prefix, data){
 
 let _prevApp={my:'',her:''};
 let _prevTooltipHtml={my:'',her:''};
-function updateCard(prefix,data,online){
+function updateCard(prefix,data,online,serverConnected = true){
   document.getElementById(prefix+'-card').classList.toggle('offline-card',!online);
-  const newApp=online?(data.app||'—'):'не в сети';
+  const newApp=online?(data.app||'—'):(data.app||'не в сети');
   if(newApp!==_prevApp[prefix]){
     _prevApp[prefix]=newApp;
     const card=document.getElementById(prefix+'-card');
@@ -203,7 +203,7 @@ function updateCard(prefix,data,online){
   }
   document.getElementById(prefix+'-app').textContent=newApp;
   const titleEl=document.getElementById(prefix+'-title');
-  const titleVal=online?(data.title||''):'';
+  const titleVal=online?(data.title||''):(data.title||'');
   titleEl.textContent=titleVal;
   titleEl.title=titleVal;
   document.getElementById(prefix+'-time').textContent=online?timeSince(data.since):'';
@@ -237,7 +237,7 @@ function updateCard(prefix,data,online){
   const cat=status==='afk'?'idle':(data.category||'other');
   const badge=document.getElementById(prefix+'-badge');
   badge.className='badge badge-'+(online?cat:'idle');
-  if(!online) badge.textContent='офлайн';
+  if(!online) badge.textContent=(serverConnected === false ? '📡 нет связи' : 'офлайн');
   else if(status==='afk') badge.textContent='😴 AFK';
   else badge.textContent=BADGES[cat]||cat;
 
@@ -525,13 +525,21 @@ function updateTimeline(myH,herH,myGender,herGender){
   if(elHer && elHer.innerHTML !== herHtml) elHer.innerHTML = herHtml;
 }
 
-function updateStatus(connected){
+function updateStatus(connected, serverConnected = true){
   const row = document.getElementById('status-row');
   const dot = document.getElementById('conn-dot');
   const txt = document.getElementById('conn-text');
   if(!row || !dot || !txt) return;
-  dot.className = 'dot ' + (connected ? 'dot-online' : 'dot-waiting');
-  txt.textContent = connected ? 'оба онлайн' : 'ожидание партнёра...';
+  if(!serverConnected){
+    dot.className = 'dot dot-error';
+    txt.textContent = 'нет связи с сервером — переподключение...';
+  } else if(!connected){
+    dot.className = 'dot dot-waiting';
+    txt.textContent = 'партнёр не в сети';
+  } else {
+    dot.className = 'dot dot-online';
+    txt.textContent = 'оба онлайн';
+  }
 }
 
 function updatePartnerStatus(st){
@@ -1171,18 +1179,23 @@ function tick(){
     if(s.theme) applyTheme(s.theme);
     const myGender = (s.my && s.my.gender) || 'male';
     const herGender = (s.partner && s.partner.gender) || (myGender === 'male' ? 'female' : 'male');
-    if(s.my) updateCard('my',s.my,true);
-    updateStatus(s.connected);
+    const srvConnected = (s.server_connected !== false);
+    if(s.my) updateCard('my',s.my,true,srvConnected);
+    updateStatus(s.connected, srvConnected);
     updatePartnerStatus(s.partner_status);
     updateMyOnlineSince(s.my_online_since);
     const statsPage = document.getElementById('page-stats');
     if(statsPage && statsPage.style.display === 'block') loadTimeStats();
+    const partnerHist = (s.partner && Array.isArray(s.partner.history)) ? s.partner.history : [];
+    const elHerTl = document.getElementById('timeline-her');
     if(s.partner && s.connected){
-      updateCard('her',s.partner,true);
-      updateTimeline(s.my_history,s.partner.history||[],myGender,herGender);
+      updateCard('her',s.partner,true,srvConnected);
+      updateTimeline(s.my_history,partnerHist,myGender,herGender);
+      if(elHerTl) elHerTl.classList.remove('timeline-stale');
     } else {
-      updateCard('her',Object.assign({ gender: herGender }, s.partner||{}),false);
-      updateTimeline(s.my_history,[],myGender,herGender);
+      updateCard('her',Object.assign({ gender: herGender }, s.partner||{}),false,srvConnected);
+      updateTimeline(s.my_history,partnerHist,myGender,herGender);
+      if(elHerTl) elHerTl.classList.toggle('timeline-stale', partnerHist.length > 0);
     }
     if(!document.hidden && !_windowIsHidden && _pendingHeartSender){
       const ps = _pendingHeartSender;
@@ -1329,12 +1342,17 @@ function sendHeartPing(){
     }, 1500);
   }
   if(window.pywebview && window.pywebview.api && window.pywebview.api.send_heart){
-    window.pywebview.api.send_heart().then(ok=>{
+    window.pywebview.api.send_heart().then(res=>{
+      const ok = (res && typeof res === 'object') ? !!res.ok : !!res;
       if(ok){
         spawnHeartAnimation();
         showHeartBanner('ОХАЁ)');
       } else {
-        showUiToast('Нет подключения к серверу');
+        const reason = (res && typeof res === 'object') ? res.reason : '';
+        if(reason === 'no_server') showUiToast('Нет связи с сервером');
+        else if(reason === 'partner_offline') showUiToast('Партнёр сейчас не в сети');
+        else if(reason === 'cooldown') showUiToast('Подожди секунду перед повторной отправкой');
+        else showUiToast('Не удалось отправить сердечко');
       }
     }).catch(e=>{
       console.error('Heart send error:', e);

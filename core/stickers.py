@@ -1,8 +1,22 @@
 """
 Встроенные стикеры Together.
 """
+import base64
+import os
+from core.paths import resource_path
 
-# База встроенных стикеров: id -> data URI (WebP)
+# Порядок и подписи стикеров в пикере
+STICKER_DEFS = [
+    ("cat", "Котик"),
+    ("heart", "Сердечко"),
+    ("homyak", "Хомяк"),
+    ("tyanka", "Тянка"),
+    ("krytoi", "Крутой"),
+    ("dayn", "Даун"),
+    ("shluha", "Шлюха"),
+]
+
+# База встроенных стикеров: id -> data URI (WebP / PNG)
 STICKERS = {
     "cat": (
         "data:image/webp;base64,"
@@ -10,8 +24,32 @@ STICKERS = {
     )
 }
 
+_LOADED = False
+
+
+def _ensure_loaded():
+    global _LOADED
+    if _LOADED:
+        return
+    _LOADED = True
+    for sid, _label in STICKER_DEFS:
+        if sid in STICKERS:
+            continue
+        p = resource_path("assets", f"{sid}.png")
+        if os.path.isfile(p):
+            try:
+                with open(p, "rb") as f:
+                    b64 = base64.b64encode(f.read()).decode("ascii")
+                STICKERS[sid] = f"data:image/png;base64,{b64}"
+            except Exception:
+                pass
+
+
 def get_sticker(sticker_id):
+    _ensure_loaded()
     return STICKERS.get(sticker_id)
 
+
 def get_all_stickers():
-    return dict(STICKERS)
+    _ensure_loaded()
+    return {sid: STICKERS[sid] for sid, _ in STICKER_DEFS if sid in STICKERS}

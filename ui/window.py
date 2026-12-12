@@ -128,6 +128,7 @@ class WindowAPI:
             "my_history":  fmt(history, "you"),
             "partner":     partner,
             "connected":   connected,
+            "server_connected": _network.is_server_connected() if _network else False,
             "my_online_since": _tracker.get_session_start().strftime("%H:%M") if _tracker else "—",
             "partner_status": _network.get_partner_status() if _network else None,
             "time_stats":  _tracker.get_time_stats(),
@@ -450,10 +451,17 @@ class WindowAPI:
 
     def refresh_chat(self):
         if _chat_window:
+            _eval_js_async(_chat_window, "loadChat();")
+
+    def mark_chat_read(self):
+        if _network and getattr(_network, "chat", None):
             try:
-                _chat_window.evaluate_js("loadChat();")
+                _network.chat.mark_all_read()
+                _network.send_read_receipt()
+                return True
             except Exception:
-                pass
+                return False
+        return False
             
     def send_message(self, text, reply_to_uid=None, reply_sender=None, reply_text=None, sticker=None):
         if _network:
@@ -586,6 +594,7 @@ def open_chat_window():
     if _network and getattr(_network, "chat", None):
         try:
             _network.chat.mark_all_read()
+            _network.send_read_receipt()
         except Exception:
             pass
 
@@ -665,24 +674,13 @@ def run_webview_loop(tracker, network, stats=None):
     )
 
     def _on_incoming_message(data):
-        # Если открыто окно чата — помечаем прочитанным, сбрасываем индикатор набора и перерисовываем
+        # Если открыто окно чата — обновляем сообщения и шлём read receipt (если окно в фокусе)
         if _chat_window:
-            if _network and getattr(_network, "chat", None):
-                try:
-                    _network.chat.mark_all_read()
-                except Exception:
-                    pass
-            try:
-                _chat_window.evaluate_js("onPartnerTyping(false); loadChat();")
-            except Exception:
-                pass
+            _eval_js_async(_chat_window, "onPartnerTyping(false); loadChat(); notifyReadIfFocused();")
         else:
             # Окно чата не открыто — зажигаем красную точку на кнопке 💬
             if _window:
-                try:
-                    _window.evaluate_js("setChatBadge(true)")
-                except Exception:
-                    pass
+                _eval_js_async(_window, "setChatBadge(true)")
 
         # Звуковое уведомление — без визуального попапа, не засоряет интерфейс
         from core.notifications import play_chat_sound
@@ -732,12 +730,9 @@ def run_webview_loop(tracker, network, stats=None):
 
     network.on_typing(_on_incoming_typing)
 
-    def _on_message_delivered(msg_uid):
+    def _on_message_delivered(msg_uid, state=1):
         if _chat_window and msg_uid:
-            try:
-                _chat_window.evaluate_js(f"markMessageDelivered({json.dumps(msg_uid)});")
-            except Exception:
-                pass
+            _eval_js_async(_chat_window, f"updateMessageDelivery({json.dumps(msg_uid)}, {int(state)});")
 
     network.on_delivery(_on_message_delivered)
 

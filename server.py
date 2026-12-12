@@ -13,6 +13,7 @@ import contextlib
 import hmac
 import json
 import logging
+import socket
 import sqlite3
 import os
 import time
@@ -37,6 +38,58 @@ logging.basicConfig(
 ROOM_CLIENTS = {}
 WRITER_TO_CLIENT = {}
 PACKET_COUNTS_BUFFER = {}  # device_id -> {room_key, user_name, app_version, ip_address, count}
+ROOM_LAST_STATE = {}       # room_key -> { device_id: last activity payload }
+ROOM_CLEANUP_TASKS = {}    # room_key -> asyncio.Task (delayed cleanup when room empties)
+
+def _enable_tcp_keepalive(writer: asyncio.StreamWriter):
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except Exception:
+        pass
+
+
+async def _safe_send(writer: asyncio.StreamWriter, payload_bytes: bytes, timeout: float = 3.0) -> bool:
+    try:
+        writer.write(payload_bytes)
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def _evict_if_same_writer(room_key: str, dev_id: str, expected_writer: asyncio.StreamWriter):
+    room = ROOM_CLIENTS.get(room_key)
+    if room:
+        entry = room.get(dev_id)
+        if entry and entry.get("writer") is expected_writer:
+            room.pop(dev_id, None)
+    try:
+        expected_writer.close()
+    except Exception:
+        pass
+
+
+async def _cleanup_empty_room(room_key: str, delay: float = 90.0):
+    try:
+        await asyncio.sleep(delay)
+        if not ROOM_CLIENTS.get(room_key):
+            ROOM_LAST_STATE.pop(room_key, None)
+            ROOM_CLIENTS.pop(room_key, None)
+            logging.info(f"Комната '{mask_room_key(room_key)}' очищена после ухода обоих участников")
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if ROOM_CLEANUP_TASKS.get(room_key) is asyncio.current_task():
+            ROOM_CLEANUP_TASKS.pop(room_key, None)
 
 # Глобальные счетчики сессии:
 SERVER_START_TIME = time.time()
@@ -301,6 +354,7 @@ def delete_offline_messages(ids):
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
     peer = writer.get_extra_info("peername")
     peer_ip = peer[0] if peer else "unknown"
+    _enable_tcp_keepalive(writer)
     logging.info(f"Новое TCP-соединение от {peer}")
 
     current_room = None
@@ -343,8 +397,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                         "code": "ROOM_FULL",
                         "message": "Комната уже занята двумя другими устройствами. Проверьте ключ подключения."
                     }, ensure_ascii=False) + "\n"
-                    writer.write(err_msg.encode("utf-8"))
-                    await writer.drain()
+                    await _safe_send(writer, err_msg.encode("utf-8"))
                     break
 
                 # Отвязываем от старой комнаты при смене
@@ -355,8 +408,22 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
                 current_room = room_key
                 current_device = device_id
+
+                # Отменяем отложенную очистку кэша комнаты, если кто-то вернулся
+                pending_cleanup = ROOM_CLEANUP_TASKS.pop(current_room, None)
+                if pending_cleanup:
+                    pending_cleanup.cancel()
+
                 if current_room not in ROOM_CLIENTS:
                     ROOM_CLIENTS[current_room] = {}
+
+                prev_entry = ROOM_CLIENTS[current_room].get(current_device)
+                if prev_entry and prev_entry.get("writer") is not writer:
+                    try:
+                        prev_entry["writer"].close()
+                    except Exception:
+                        pass
+
                 ROOM_CLIENTS[current_room][current_device] = {
                     "writer": writer,
                     "ip": peer_ip,
@@ -374,10 +441,18 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                     "pairing_key": current_room,
                     "device_id": current_device
                 }, ensure_ascii=False) + "\n"
-                writer.write(reg_confirm.encode("utf-8"))
-                await writer.drain()
+                if not await _safe_send(writer, reg_confirm.encode("utf-8")):
+                    break
 
-                # Доставка накопившихся оффлайн-сообщений (удаляем ТОЛЬКО после успешного drain)
+                # Отдаём сохранённую последнюю активность партнёра, если он сейчас оффлайн
+                cached_map = ROOM_LAST_STATE.get(current_room, {})
+                for p_dev, p_state in list(cached_map.items()):
+                    if p_dev != current_device and p_dev not in ROOM_CLIENTS.get(current_room, {}):
+                        snap = dict(p_state)
+                        snap["cached_offline"] = True
+                        await _safe_send(writer, (json.dumps(snap, ensure_ascii=False) + "\n").encode("utf-8"))
+
+                # Доставка накопившихся оффлайн-сообщений (удаляем ТОЛЬКО после успешной отправки)
                 queued_rows = await asyncio.to_thread(fetch_offline_messages, current_room, current_device)
                 if queued_rows:
                     logging.info(f"Доставляем {len(queued_rows)} оффлайн-сообщений устройству {current_device}")
@@ -389,10 +464,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                             out_line = json.dumps(q_obj, ensure_ascii=False) + "\n"
                         except Exception:
                             out_line = qm + "\n"
-                        writer.write(out_line.encode("utf-8"))
+                        if not await _safe_send(writer, out_line.encode("utf-8")):
+                            break
                         delivered_ids.append(msg_id)
-                    await writer.drain()
-                    await asyncio.to_thread(delete_offline_messages, delivered_ids)
+                    if delivered_ids:
+                        await asyncio.to_thread(delete_offline_messages, delivered_ids)
 
             # Обновляем метаданные в памяти и буферизуем статистику (без синхронного I/O на каждый пакет)
             if current_room and current_device:
@@ -417,12 +493,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
             # Обработка ping/pong
             if msg_type == "ping":
-                try:
-                    pong_msg = json.dumps({"type": "pong"}, ensure_ascii=False) + "\n"
-                    writer.write(pong_msg.encode("utf-8"))
-                    await writer.drain()
-                except Exception:
-                    pass
+                pong_msg = (json.dumps({"type": "pong"}, ensure_ascii=False) + "\n").encode("utf-8")
+                if not await _safe_send(writer, pong_msg):
+                    break
                 continue
 
             # Обработка сообщений чата
@@ -434,17 +507,13 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
                 for other_dev, dev_info in list(room_conns.items()):
                     if other_dev != current_device:
-                        try:
-                            dev_info["writer"].write((payload_str + "\n").encode("utf-8"))
-                            await dev_info["writer"].drain()
+                        other_writer = dev_info["writer"]
+                        ok = await _safe_send(other_writer, (payload_str + "\n").encode("utf-8"))
+                        if ok:
                             sent_to_online = True
-                        except Exception as write_err:
-                            logging.warning(f"Ошибка отправки сообщения клиенту {other_dev}: {write_err}")
-                            ROOM_CLIENTS[current_room].pop(other_dev, None)
-                            try:
-                                dev_info["writer"].close()
-                            except Exception:
-                                pass
+                        else:
+                            logging.warning(f"Таймаут/ошибка отправки сообщения клиенту {other_dev} — сбрасываю зависший сокет")
+                            _evict_if_same_writer(current_room, other_dev, other_writer)
 
                 if not sent_to_online:
                     known_devices = await asyncio.to_thread(get_room_devices, current_room)
@@ -454,27 +523,47 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 else:
                     await asyncio.to_thread(log_event, "message", peer_ip, f"Сообщение переслано онлайн-партнёру в комнате '{mask_room_key(current_room)}'")
 
-            # Ретрансляция активности и сердечек
+                if data.get("msg_uid"):
+                    ack_bytes = (json.dumps({
+                        "type": "msg_ack",
+                        "msg_uid": data.get("msg_uid"),
+                        "status": "delivered" if sent_to_online else "saved",
+                    }, ensure_ascii=False) + "\n").encode("utf-8")
+                    await _safe_send(writer, ack_bytes)
+
+            # Квитанция прочтения (пересылаем онлайн или кладём в оффлайн-буфер)
+            elif msg_type == "read_receipt" and current_room:
+                payload_str = json.dumps(data, ensure_ascii=False)
+                room_conns = ROOM_CLIENTS.get(current_room, {})
+                sent_to_online = False
+                for other_dev, dev_info in list(room_conns.items()):
+                    if other_dev != current_device:
+                        other_writer = dev_info["writer"]
+                        if await _safe_send(other_writer, (payload_str + "\n").encode("utf-8")):
+                            sent_to_online = True
+                        else:
+                            _evict_if_same_writer(current_room, other_dev, other_writer)
+                if not sent_to_online:
+                    known_devices = await asyncio.to_thread(get_room_devices, current_room)
+                    partner_dev = next((d for d in known_devices if d != current_device), None)
+                    await asyncio.to_thread(save_offline_message, current_room, partner_dev, payload_str, current_device)
+
+            # Ретрансляция активности, сердечек, набора и delivery_ack
             elif current_room and current_room in ROOM_CLIENTS:
                 if msg_type == "heart":
                     STATS_COUNTERS["total_hearts"] += 1
                     await asyncio.to_thread(log_event, "heart", peer_ip, f"Сердечко (ОХАЁ) от '{user_name or '?'}' в комнате '{mask_room_key(current_room)}'")
                 elif msg_type == "activity":
                     STATS_COUNTERS["total_activities"] += 1
+                    ROOM_LAST_STATE.setdefault(current_room, {})[current_device] = dict(data)
 
                 payload = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
                 for other_dev, dev_info in list(ROOM_CLIENTS[current_room].items()):
                     if other_dev != current_device:
-                        try:
-                            dev_info["writer"].write(payload)
-                            await dev_info["writer"].drain()
-                        except Exception as write_err:
-                            logging.warning(f"Ошибка отправки пакета {msg_type} клиенту {other_dev}: {write_err}")
-                            ROOM_CLIENTS[current_room].pop(other_dev, None)
-                            try:
-                                dev_info["writer"].close()
-                            except Exception:
-                                pass
+                        other_writer = dev_info["writer"]
+                        if not await _safe_send(other_writer, payload):
+                            logging.warning(f"Таймаут/ошибка отправки пакета {msg_type} клиенту {other_dev} — сбрасываю зависший сокет")
+                            _evict_if_same_writer(current_room, other_dev, other_writer)
 
     except asyncio.CancelledError:
         pass
@@ -494,14 +583,16 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                         "pairing_key": c_room,
                         "device_id": c_dev
                     }) + "\n").encode("utf-8")
-                    for dev_info in list(ROOM_CLIENTS[c_room].values()):
-                        try:
-                            dev_info["writer"].write(offline_notice)
-                            await dev_info["writer"].drain()
-                        except Exception:
-                            pass
+                    for other_dev, dev_info in list(ROOM_CLIENTS[c_room].items()):
+                        other_writer = dev_info["writer"]
+                        if not await _safe_send(other_writer, offline_notice):
+                            _evict_if_same_writer(c_room, other_dev, other_writer)
                     if not ROOM_CLIENTS[c_room]:
                         del ROOM_CLIENTS[c_room]
+                        old_task = ROOM_CLEANUP_TASKS.pop(c_room, None)
+                        if old_task:
+                            old_task.cancel()
+                        ROOM_CLEANUP_TASKS[c_room] = asyncio.create_task(_cleanup_empty_room(c_room, delay=90.0))
                     await asyncio.to_thread(log_event, "disconnect", peer_ip, f"Отключился dev={c_dev} из комнаты '{mask_room_key(c_room)}'")
 
         try:

@@ -144,8 +144,9 @@ function createMessageElement(msg, stickersMap, isGrouped, animateNew = false) {
             src = stickersMap[msg.sticker];
         }
         img.src = src;
-        img.alt = "Котик";
-        img.title = "Котик 🐾 (нажми на меня!)";
+        const sLabel = STICKER_LABELS[msg.sticker] || "Стикер";
+        img.alt = sLabel;
+        img.title = `${sLabel} 🐾`;
         img.draggable = false;
         img.onclick = (e) => {
             e.stopPropagation();
@@ -179,10 +180,11 @@ function createMessageElement(msg, stickersMap, isGrouped, animateNew = false) {
 
     if (!msg.incoming) {
         const delivEl = document.createElement("span");
-        const isDelivered = msg.delivered !== false;
-        delivEl.className = "msg-delivery" + (isDelivered ? "" : " pending");
-        delivEl.textContent = isDelivered ? "✓" : "⏳";
-        delivEl.title = isDelivered ? "Отправлено на сервер" : "Ожидает подключения...";
+        delivEl.className = "msg-delivery";
+        const dState = (msg.delivery_state !== undefined && msg.delivery_state !== null)
+            ? Number(msg.delivery_state)
+            : (msg.delivered === false ? 0 : 1);
+        _applyDeliveryState(delivEl, dState);
         footer.appendChild(delivEl);
     }
     div.appendChild(footer);
@@ -206,7 +208,7 @@ function createMessageElement(msg, stickersMap, isGrouped, animateNew = false) {
     copyBtn.textContent = "📋";
     copyBtn.onclick = (e) => {
         e.stopPropagation();
-        copyMessageText(msg.text || (msg.sticker ? "🐾 Стикер Котик" : ""), copyBtn);
+        copyMessageText(msg.text || (msg.sticker ? "🖼 Стикер" : ""), copyBtn);
     };
     actions.appendChild(copyBtn);
 
@@ -214,14 +216,57 @@ function createMessageElement(msg, stickersMap, isGrouped, animateNew = false) {
     return div;
 }
 
-function markMessageDelivered(msgUid) {
-    if (!msgUid) return;
-    const bubble = document.querySelector(`.message[data-msg-uid="${CSS.escape(msgUid)}"] .msg-delivery`);
-    if (bubble) {
-        bubble.classList.remove("pending");
-        bubble.textContent = "✓";
-        bubble.title = "Отправлено на сервер";
+const STICKER_LABELS = {
+    cat: "Котик",
+    heart: "Сердечко",
+    homyak: "Хомяк",
+    tyanka: "Тянка",
+    krytoi: "Крутой",
+    dayn: "Даун",
+    shluha: "Шлюха",
+};
+
+function _applyDeliveryState(el, state) {
+    if (!el) return;
+    const s = Number(state);
+    el.classList.remove("pending", "delivered", "read");
+    if (s >= 2) {
+        el.classList.add("read");
+        el.textContent = "✓✓";
+        el.title = "Прочитано";
+    } else if (s === 1) {
+        el.classList.add("delivered");
+        el.textContent = "✓";
+        el.title = "Доставлено";
+    } else {
+        el.classList.add("pending");
+        el.textContent = "⏳";
+        el.title = "Не отправлено (ожидает связи)";
     }
+}
+
+function updateMessageDelivery(msgUid, state) {
+    if (!msgUid) return;
+    const el = document.querySelector(`.message[data-msg-uid="${CSS.escape(msgUid)}"] .msg-delivery`);
+    if (el) {
+        _applyDeliveryState(el, state);
+    }
+}
+
+function markMessageDelivered(msgUid) {
+    updateMessageDelivery(msgUid, 1);
+}
+
+let _readReceiptTimer = null;
+function notifyReadIfFocused() {
+    if (document.hidden) return;
+    if (typeof document.hasFocus === "function" && !document.hasFocus()) return;
+    if (_readReceiptTimer) clearTimeout(_readReceiptTimer);
+    _readReceiptTimer = setTimeout(() => {
+        if (window.pywebview && pywebview.api && pywebview.api.mark_chat_read) {
+            pywebview.api.mark_chat_read().catch(() => {});
+        }
+    }, 250);
 }
 
 async function loadChat(options = {}) {
@@ -273,11 +318,14 @@ async function loadChat(options = {}) {
     }
 
     if (canAppendOnly) {
-        // Обновляем статус доставки на уже отрисованных своих сообщениях
+        // Обновляем статус доставки/прочтения на уже отрисованных своих сообщениях
         for (let i = 0; i < _renderedKeys.length; i++) {
             const m = messages[i];
-            if (!m.incoming && m.delivered !== false && m.msg_uid) {
-                markMessageDelivered(m.msg_uid);
+            if (!m.incoming && m.msg_uid) {
+                const dState = (m.delivery_state !== undefined && m.delivery_state !== null)
+                    ? Number(m.delivery_state)
+                    : (m.delivered === false ? 0 : 1);
+                updateMessageDelivery(m.msg_uid, dState);
             }
         }
 
@@ -372,6 +420,7 @@ async function loadChat(options = {}) {
         if (chat) chat.scrollTop = prevScrollTop;
         updateScrollBottomBtn();
     }
+    notifyReadIfFocused();
 }
 
 // ── Ответ на конкретное сообщение ─────────────────────────────────────
@@ -379,7 +428,7 @@ function startReply(msg) {
     window._replyingTo = {
         msg_uid: msg.msg_uid || null,
         sender: msg.incoming ? (msg.sender || "Партнёр") : (msg.sender || _myName || "Я"),
-        text: msg.text || (msg.sticker ? "🐾 Стикер Котик" : ""),
+        text: msg.text || (msg.sticker ? "🖼 Стикер" : ""),
     };
     document.getElementById("reply-preview-sender").textContent = window._replyingTo.sender;
     document.getElementById("reply-preview-text").textContent = window._replyingTo.text;
@@ -394,7 +443,8 @@ function startReply(msg) {
     if (input) input.focus();
 }
 
-async function sendCatSticker(btnEl) {
+async function sendSticker(stickerId, btnEl) {
+    if (!stickerId) return;
     if (btnEl) {
         btnEl.style.transform = "scale(0.88)";
         setTimeout(() => { btnEl.style.transform = ""; }, 180);
@@ -427,13 +477,17 @@ async function sendCatSticker(btnEl) {
                 replying ? replying.msg_uid : null,
                 replying ? replying.sender : null,
                 replying ? replying.text : null,
-                "cat"
+                stickerId
             );
         }
         await loadChat({ forceScrollBottom: true });
     } catch(e) {
-        console.error("sendCatSticker error:", e);
+        console.error("sendSticker error:", e);
     }
+}
+
+function sendCatSticker(btnEl) {
+    return sendSticker("cat", btnEl);
 }
 
 function cancelReply() {
@@ -623,7 +677,7 @@ function escapeHtml(str) {
 
 function isEligibleRecentEmoji(item) {
     if (!item || typeof item !== "string") return false;
-    if (item === "cat") return false;
+    if (Object.prototype.hasOwnProperty.call(STICKER_LABELS, item)) return false;
     if (ALL_KAOMOJIS.includes(item)) return false;
     if (/[()[\]{}~^\\/|_~*ノツД∀▔‿˘з⌣]/.test(item)) return false;
     return true;
@@ -681,17 +735,20 @@ async function renderStickersPicker() {
     if (!sGrid) return;
     sGrid.innerHTML = "";
     const stickersMap = await getStickersMap();
-    if (stickersMap && stickersMap["cat"]) {
+    if (!stickersMap) return;
+    for (const [sid, src] of Object.entries(stickersMap)) {
+        if (!src) continue;
+        const label = STICKER_LABELS[sid] || sid;
         const item = document.createElement("div");
         item.className = "sticker-item";
-        item.title = "Отправить котика 🐾";
+        item.title = label;
         const img = document.createElement("img");
-        img.src = stickersMap["cat"];
-        img.alt = "Котик";
+        img.src = src;
+        img.alt = label;
         item.appendChild(img);
         item.onclick = (e) => {
             e.stopPropagation();
-            sendCatSticker(item);
+            sendSticker(sid, item);
         };
         sGrid.appendChild(item);
     }
@@ -886,6 +943,7 @@ window.addEventListener("pywebviewready", () => {
     }
     loadChat();
     loadRecentFromBackend();
+    window.addEventListener("focus", notifyReadIfFocused);
 
     const chatList = document.getElementById("chat-list");
     if (chatList) {

@@ -248,8 +248,11 @@ body {
 .message.me .time { color: rgba(255, 255, 255, 0.75); }
 .msg-delivery { font-size: 10px; color: rgba(255, 255, 255, 0.75); line-height: 1; user-select: none; }
 .msg-delivery.pending { opacity: 0.72; }
+.msg-delivery.delivered { color: rgba(255, 255, 255, 0.78); }
+.msg-delivery.read { color: #7dd3fc; font-weight: 700; letter-spacing: -2.2px; padding-right: 2px; }
 .message.has-sticker.sticker-only .msg-delivery,
 .message.has-sticker.sticker-only .time { color: var(--text-muted); }
+.message.has-sticker.sticker-only .msg-delivery.read { color: var(--accent-light); }
 
 /* ── Действия над сообщением ─────────────────────────────────────────── */
 .msg-actions {
@@ -443,7 +446,7 @@ body {
   letter-spacing: 0.6px; padding: 6px 4px 4px 4px; user-select: none;
 }
 .picker-divider { height: 1px; background: var(--border-subtle); margin: 6px 2px; }
-.stickers-grid { display: flex; align-items: center; gap: 8px; padding: 2px 4px 4px 4px; }
+.stickers-grid { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px 4px 4px 4px; }
 .sticker-item {
   width: 50px; height: 50px; border-radius: 12px; background: var(--pill-bg);
   border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
